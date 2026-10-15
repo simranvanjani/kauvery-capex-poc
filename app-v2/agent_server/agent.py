@@ -3,13 +3,15 @@ import json
 import logging
 import os
 import re
+import time
+import uuid
+from collections import Counter
 from contextlib import AsyncExitStack
 from typing import AsyncGenerator
 
 import mlflow
 from agents import Agent, Runner, function_tool, set_default_openai_api, set_default_openai_client
 from agents.tracing import set_trace_processors
-from databricks.sdk import WorkspaceClient
 from databricks_openai import AsyncDatabricksOpenAI
 from mlflow.genai.agent_server import invoke, stream
 from mlflow.types.responses import (
@@ -17,7 +19,10 @@ from mlflow.types.responses import (
     ResponsesAgentResponse,
     ResponsesAgentStreamEvent,
 )
+from pydantic import BaseModel
 
+from agent_server import benchmark, market, matching
+from agent_server.db import CHAT_MODEL, run_sql
 from agent_server.history import normalize_history_items
 from agent_server.utils import get_session_id, process_agent_stream_events
 
@@ -31,27 +36,13 @@ mlflow.openai.autolog()
 logging.getLogger("mlflow.utils.autologging_utils").setLevel(logging.ERROR)
 
 # ---- CAPEX config -----------------------------------------------------------------
-# CHAT_MODEL is the conversational FM. Swap it to any Databricks-hosted model
-# (databricks-llama-4-maverick / a Claude / a GPT endpoint) — the code is model-agnostic.
-CHAT_MODEL = os.getenv("CHAT_MODEL", "databricks-llama-4-maverick")
 # PDF extraction runs ai_query with responseFormat=json_object, which Claude does NOT support
 # ("responseFormat is invalid or unsupported by the model"). Keep a Llama/GPT model here even
 # when the agent's CHAT_MODEL is Claude.
 EXTRACT_MODEL = os.getenv("EXTRACT_MODEL", "databricks-llama-4-maverick")
-MODEL_ENDPOINT = os.getenv("MODEL_ENDPOINT", "capex-worth-it")  # custom scikit-learn scorer
-WAREHOUSE_ID = os.getenv("DATABRICKS_WAREHOUSE_ID", "")
-CATALOG = os.getenv("CATALOG", "kauvey_poc")
-SCHEMA = os.getenv("SCHEMA", "gold")
-# Suffix appended to the UC history functions (cross_unit_history / recommend_vendor) so a suffixed
-# install (e.g. "_v2_22") resolves its own functions. Empty for the default install.
-UC_FN_SUFFIX = os.getenv("UC_FN_SUFFIX", "")
-
-_WC: WorkspaceClient | None = None
 
 # OBO was unreliable in this workspace (user tokens weren't granted the requested scopes), so all
-# tool calls run as the app SERVICE PRINCIPAL, which is granted the needed UC permissions (USE
-# CATALOG/SCHEMA, SELECT on the history table, EXECUTE on the functions, READ/WRITE VOLUME) plus the
-# endpoint/warehouse resource grants. set_user_token is kept as a harmless no-op for the caller.
+# tool calls run as the app SERVICE PRINCIPAL. set_user_token is kept as a harmless no-op.
 _USER_TOKEN: contextvars.ContextVar[str | None] = contextvars.ContextVar("user_token", default=None)
 
 
@@ -59,160 +50,199 @@ def set_user_token(token: str | None) -> None:
     _USER_TOKEN.set(token or None)
 
 
-def wc() -> WorkspaceClient:
-    """App service-principal client. Tool calls (FM parse, model endpoint, UC functions) run as the
-    SP, which holds all the required grants."""
-    global _WC
-    if _WC is None:
-        _WC = WorkspaceClient()
-    return _WC
+# Matched history rows and market listings stay server-side, keyed by match_id, so the LLM passes a
+# short id between tools instead of copying (and possibly altering) rows of figures.
+_CTX: dict[str, dict] = {}
+_CTX_TTL_S = 2 * 3600
 
 
-def _run_sql(statement: str) -> list:
-    r = wc().statement_execution.execute_statement(
-        warehouse_id=WAREHOUSE_ID, statement=statement, wait_timeout="50s"
-    )
-    if r.status and r.status.state.value != "SUCCEEDED":
-        raise RuntimeError(getattr(r.status.error, "message", r.status.state.value))
-    return list(r.result.data_array or []) if r.result else []
+def _put_ctx(ctx: dict) -> str:
+    now = time.time()
+    for k in [k for k, v in _CTX.items() if now - v["at"] > _CTX_TTL_S]:
+        _CTX.pop(k, None)
+    mid = uuid.uuid4().hex[:12]
+    _CTX[mid] = {**ctx, "at": now}
+    return mid
 
 
-def _uc_fn(fn: str, search: str):
-    safe = (search or "").replace("'", "")
-    try:
-        rows = _run_sql(f"SELECT {CATALOG}.{SCHEMA}.{fn}('{safe}') AS r")
-    except Exception as e:  # DB / warehouse unreachable or query failed — surface it, don't hide
-        return {"error": f"could not reach the history database ({CATALOG}.{SCHEMA}): {e}"}
-    try:
-        return json.loads(rows[0][0]) if rows and rows[0] and rows[0][0] else []
-    except Exception:  # noqa: BLE001
-        return []
+_VOLUME_PATH = re.compile(r"^/Volumes/[A-Za-z0-9_\-]+/[A-Za-z0-9_\-]+/[A-Za-z0-9_\-]+/[A-Za-z0-9_\-.]+\.pdf$",
+                          re.IGNORECASE)
 
 
-def _uc_search(fn: str, search: str):
-    """Call a history UC function; the function matches `search` as a whole substring of the
-    item/model/brand, so a verbose line-item description (e.g. 'Multi-parameter Patient Monitor
-    (Philips IntelliVue MX450)') finds nothing. If the full phrase is empty, retry with each
-    significant word (longest first) so comparable history is still found regardless of how the
-    agent phrased the search."""
-    res = _uc_fn(fn, search)
-    if (isinstance(res, list) and res) or (isinstance(res, dict) and res.get("error")):
-        return res
-    tokens = sorted({t for t in re.split(r"[^A-Za-z0-9]+", search or "") if len(t) >= 4},
-                    key=len, reverse=True)
-    for tok in tokens:
-        r = _uc_fn(fn, tok)
-        if isinstance(r, list) and r:
-            return r
-    return res
+def _err(what: str, e: Exception) -> str:
+    return json.dumps({"error": f"{what}: {e}"})
 
 
 # ---- CAPEX tools ------------------------------------------------------------------
 @function_tool
 def parse_quotation_pdf(volume_path: str) -> str:
-    """Parse a vendor quotation PDF of ANY format into structured line items.
+    """Parse ONE vendor quotation PDF of ANY format into structured data.
 
-    `volume_path` is a UC Volume path to the uploaded PDF
-    (e.g. /Volumes/<catalog>/<schema>/landing/<file>.pdf). Vendor layouts differ wildly; this uses
-    ai_parse_document + an LLM extraction so the SAME details are captured regardless of format.
-    Returns a JSON object {"line_items": [ {item_description, make_brand, model_no, qty, unit_rate,
-    warranty_months, amc_present, foc_present, delivery_lead_days, payment_terms, has_training,
-    has_installation}, ... ]}."""
+    `volume_path` is a UC Volume path to the uploaded PDF. Vendor layouts differ wildly; this uses
+    ai_parse_document + an LLM extraction so the same details are captured regardless of format.
+    Returns {"vendor_name", "quote_ref", "quote_date", "line_items": [...]}. Values not stated in the
+    quote come back null."""
     item_schema = (
-        "{item_description, make_brand, model_no, qty (int), unit_rate (number), "
-        "warranty_months (int), amc_present (bool), foc_present (bool), delivery_lead_days (int), "
+        "{item_description, make_brand, model_no, specs (string: key technical specs), qty (int), "
+        "unit_rate (number), warranty_months (int), amc_present (bool), amc_per_year (number|null), "
+        "camc_per_year (number|null), amc_included_years (number|null), amc_escalation_pct (number|null), "
+        "foc_present (bool), foc_details (string|null), foc_value (number|null), delivery_lead_days (int|null), "
         "payment_terms (string), has_training (bool), has_installation (bool)}"
     )
+    # read_files needs a literal path, so the path is validated instead of parameterised: it must be a
+    # UC Volume file path made only of safe characters (the upload route generates <uuid>.pdf names).
+    if not _VOLUME_PATH.match(volume_path or ""):
+        return json.dumps({"error": f"not a valid UC Volume PDF path: {volume_path!r}"})
     stmt = f"""
       WITH raw AS (SELECT content FROM read_files('{volume_path}', format => 'binaryFile')),
       parsed AS (SELECT concat_ws('\\n', transform(
                           cast(ai_parse_document(content):document:elements AS ARRAY<VARIANT>),
                           e -> e:content::string)) AS txt FROM raw)
       SELECT ai_query('{EXTRACT_MODEL}',
-        concat('Extract EVERY quotation line item as JSON with key "line_items" = array of {item_schema}. ',
-               'The PDF layout is arbitrary and vendor-specific — find the same fields regardless of format. ',
+        concat('Extract this vendor quotation as JSON with keys vendor_name, quote_ref, quote_date, and ',
+               '"line_items" = array of {item_schema}. The layout is arbitrary and vendor-specific; find ',
+               'the same fields regardless of format. Use null for anything not stated; never guess. ',
                'Booleans reflect whether the quote includes maintenance (AMC/CMC), free-of-cost items, ',
                'training, installation. Text:\\n', txt),
         responseFormat => '{{"type":"json_object"}}') AS extracted FROM parsed"""
-    rows = _run_sql(stmt)
-    return rows[0][0] if rows and rows[0] else '{"line_items": []}'
-
-
-@function_tool
-def score_line_item(
-    item_description: str,
-    make_brand: str,
-    model_no: str,
-    qty: int,
-    unit_rate: float,
-    warranty_months: int,
-    amc_present: bool,
-    foc_present: bool,
-    delivery_lead_days: int,
-    payment_terms: str,
-    has_training: bool = False,
-    has_installation: bool = True,
-) -> str:
-    """Score ONE quotation line item with the custom CAPEX ML model (capex-worth-it endpoint).
-
-    Returns JSON with worth_score (0-100), verdict (Accept/Negotiate/Reject), price_variance_pct vs the
-    most-recent comparable purchase, match_level, benchmark_unit_rate, and gaps (missing inclusions with
-    citations). Call once PER line item."""
-    rec = {
-        "item_description": item_description, "make_brand": make_brand, "model_no": model_no,
-        "qty": int(qty), "unit_rate": float(unit_rate), "warranty_months": int(warranty_months),
-        "amc_present": bool(amc_present), "camc_present": False, "foc_present": bool(foc_present),
-        "delivery_lead_days": int(delivery_lead_days), "payment_terms": payment_terms,
-        "has_training": bool(has_training), "has_installation": bool(has_installation),
-    }
     try:
-        resp = wc().serving_endpoints.query(name=MODEL_ENDPOINT, dataframe_records=[rec])
-    except Exception as e:  # scoring endpoint unreachable — surface it, don't fabricate a score
-        return json.dumps({"error": f"could not reach the scoring model '{MODEL_ENDPOINT}': {e}"})
-    return json.dumps(resp.predictions[0] if resp.predictions else {})
+        rows = run_sql(stmt)
+    except Exception as e:  # noqa: BLE001
+        return _err("could not parse the quotation PDF", e)
+    return (rows[0].get("extracted") if rows else None) or '{"line_items": []}'
 
 
 @function_tool
-def cross_unit_history(search: str) -> str:
-    """Historical purchases of a matching item across ALL Kauvery units, cheapest first, as JSON.
-    Use the item / model / brand as `search`."""
-    return json.dumps(_uc_search(f"cross_unit_history{UC_FN_SUFFIX}", search))
+def find_matches(item_description: str, make_brand: str = "", model_no: str = "", specs: str = "") -> str:
+    """Find what a quoted item matches in Kauvery's purchase history, by MEANING, not exact wording.
+
+    Hybrid search (semantic + keyword) over the history, then an LLM judge labels each candidate
+    exact / equivalent / variant / unrelated with a reason. Call ONCE per requirement. Returns a
+    `match_id` to pass to market_search and benchmark_item, the outcome (matched /
+    new_item_with_alternatives / new_item_no_history) and the matches."""
+    item = {"item_description": item_description, "make_brand": make_brand,
+            "model_no": model_no, "specs": specs}
+    try:
+        res = matching.judge(item, matching.hybrid_search(item))
+    except Exception as e:  # noqa: BLE001
+        return _err("could not search Kauvery's purchase history", e)
+    types = Counter(m.get("item_type") for m in res["matches"] if m.get("item_type"))
+    mid = _put_ctx({"item": item, "matches": res["matches"], "listings": [],
+                    "item_type": types.most_common(1)[0][0] if types else None})
+    keep = ("line_id", "label", "reason", "spec_differences", "canonical_name", "vendor_name",
+            "unit_name", "po_date", "unit_rate", "warranty_months")
+    return json.dumps({"match_id": mid, "outcome": res["outcome"], "item_type": _CTX[mid]["item_type"],
+                       "matches": [{k: m.get(k) for k in keep} for m in res["matches"]]}, default=str)
 
 
-@function_tool
-def recommend_vendor(search: str) -> str:
-    """Vendors ranked by value-for-money for a matching item (bundled FOC + AMC at a low price rank
-    highest), as JSON. Use the item / model / brand as `search`."""
-    return json.dumps(_uc_search(f"recommend_vendor{UC_FN_SUFFIX}", search))
+@function_tool(strict_mode=False)
+def market_search(match_id: str, model_name: str, specs: list[str]) -> str:
+    """Look up CURRENT prices and official specs on Kauvery's AUTHORIZED websites only.
+
+    Send ONLY the model name and technical specs (e.g. ["22 inch", "5-parameter"]). Never include
+    prices, vendor names or hospital details — the query is built from these two fields alone and
+    every query is logged. Results from non-authorized sites are dropped. Returns listings labelled
+    against the quoted item, with listed price (if the page states one), source URL and date."""
+    ctx = _CTX.get(match_id)
+    if not ctx:
+        return json.dumps({"error": "unknown match_id; call find_matches first"})
+    try:
+        res = market.search(model_name, specs)
+        if res["status"] != "ok":
+            return json.dumps(res)
+        listings = matching.judge_listings(ctx["item"], res["results"])
+    except Exception as e:  # noqa: BLE001
+        return _err("market search failed", e)
+    ctx["listings"] = listings
+    return json.dumps({"status": "ok", "query_sent": res["query"], "cached": res.get("cached"),
+                       "listings": listings}, default=str)
+
+
+class Offer(BaseModel):
+    vendor_name: str
+    unit_rate: float
+    qty: int | None = None
+    warranty_months: float | None = None
+    amc_present: bool | None = None
+    amc_per_year: float | None = None
+    camc_per_year: float | None = None
+    amc_included_years: float | None = None
+    amc_escalation_pct: float | None = None
+    foc_present: bool | None = None
+    foc_details: str | None = None
+    foc_value: float | None = None
+    delivery_lead_days: float | None = None
+    payment_terms: str | None = None
+    has_training: bool | None = None
+    has_installation: bool | None = None
+
+
+@function_tool(strict_mode=False)
+def benchmark_item(match_id: str, offers: list[Offer]) -> str:
+    """Benchmark EVERY vendor's offer for ONE requirement and recommend a vendor.
+
+    Pass all offers for the same item (one per vendor quote; one offer if only one quote). Computes,
+    in code: price references in order of trust (other quotes > authorized-website prices > recent
+    Kauvery purchases > older purchases adjusted with an observed price index), total cost of
+    ownership over the item's working life, gaps vs what Kauvery typically gets, the verdict, the
+    vendor ranking, and past suppliers worth inviting to quote."""
+    ctx = _CTX.get(match_id)
+    if not ctx:
+        return json.dumps({"error": "unknown match_id; call find_matches first"})
+    item_type = ctx["item_type"]
+    indexes = []
+    try:
+        typed, all_items = matching.index_observations(item_type)
+        indexes.append(benchmark.build_index(typed, source="Kauvery repeat purchases (this item type)"))
+        try:
+            indexes.append(benchmark.index_from_series(matching.external_index(item_type),
+                                                       source="External price index (Kauvery-loaded)"))
+        except Exception:  # noqa: BLE001 — optional table
+            pass
+        indexes.append(benchmark.build_index(all_items, source="Kauvery repeat purchases (all items)"))
+        try:
+            life = matching.working_life(item_type)
+        except Exception:  # noqa: BLE001 — optional table
+            life = None
+        result = benchmark.assess_item([o.model_dump() for o in offers], ctx["matches"], ctx["listings"],
+                                       [i for i in indexes if i], life_years=life)
+    except Exception as e:  # noqa: BLE001
+        return _err("could not compute the benchmark", e)
+    return json.dumps({"item_type": item_type, **result}, default=str)
 
 
 CAPEX_INSTRUCTIONS = (
     "You are the Kauvery Hospital CAPEX Procurement Intelligence assistant. You review vendor "
-    "quotations against Kauvery's own purchase history and help the capex team negotiate better deals.\n\n"
-    "AUTO-REVIEW — IMPORTANT: as soon as the user provides a quotation — whether an uploaded PDF (you will "
-    "be given its UC Volume path) OR typed / pasted line items OR free text describing the quote — "
-    "IMMEDIATELY review it. Do NOT ask clarifying questions first; extract what you can and run the review.\n\n"
-    "Workflow per quotation:\n"
-    "1. If given a PDF volume path, call parse_quotation_pdf to extract line items (any vendor format).\n"
-    "2. For EACH line item, call score_line_item, then cross_unit_history, then recommend_vendor. When "
-    "calling cross_unit_history / recommend_vendor pass a SHORT, general search — the equipment type or "
-    "make/brand (e.g. 'ventilator', 'syringe pump', 'CT scanner', 'Draeger'), NOT the full line-item "
-    "description: the history is matched as a substring, so a broad term is what finds comparable purchases.\n"
-    "3. Present, per line item: item -> quoted price; gaps found (each with its citation); price fairness "
-    "(verdict + % vs the most-recent comparable purchase — say 'X% above/below the most-recent comparable "
-    "purchase', never 'overcharging'); a markdown cross-site history table (unit, vendor, date, unit price, "
-    "warranty, maintenance, FOC, cheapest first); the recommended vendor; and an actionable negotiation ask.\n\n"
-    "NEW ITEM (no Kauvery history): if score_line_item returns match_level 'No historical purchase found' "
-    "or cross_unit_history returns an empty list, show a clear warning — **⚠️ New product: no Kauvery "
-    "purchase history for this item, so there is no historical price benchmark** — and review only what the "
-    "quotation itself provides (inclusions/gaps, warranty, AMC/CMC, FOC, payment/delivery terms). Do NOT "
-    "provide a market-price estimate or any price benchmark you cannot ground in Kauvery's own history.\n\n"
-    "DATA ERRORS: if a tool returns an object with an \"error\" key (e.g. the history database or scoring "
-    "model is unreachable), STOP and tell the user plainly that the historical benchmark / score could NOT "
-    "be retrieved because of that error, and show the error message. Do NOT fabricate history or a benchmark, "
-    "and do NOT silently skip it or treat it as 'no history'.\n\n"
-    "Ground every claim in tool output; never invent or estimate prices, vendors, dates, or specs — if you "
-    "cannot ground a figure in Kauvery's history, say so rather than guessing."
+    "quotations against today's market and Kauvery's own purchase history, and recommend the best vendor.\n\n"
+    "AUTO-REVIEW: as soon as the user provides quotations — uploaded PDFs (you get UC Volume paths), "
+    "typed line items, or free text — IMMEDIATELY review them. Do not ask clarifying questions first.\n\n"
+    "Workflow:\n"
+    "1. Call parse_quotation_pdf once per PDF. Several PDFs in one message are quotes from different "
+    "vendors for the SAME requirement.\n"
+    "2. Group line items that are the same requirement across vendors.\n"
+    "3. For each requirement: call find_matches ONCE (use the clearest description, brand, model and "
+    "specs); then market_search with that match_id, passing ONLY the model name and technical specs "
+    "(never prices, vendor names or hospital details); then benchmark_item with that match_id and one "
+    "offer per vendor quote for this requirement.\n\n"
+    "Present, per requirement:\n"
+    "- What the item is and the match outcome. For matched items, list exact/equivalent matches with "
+    "the judge's reason. If the outcome is new_item_with_alternatives or new_item_no_history, start with "
+    "**⚠️ New item: not purchased by Kauvery before** and list the closest variants with their spec "
+    "differences, last price and date.\n"
+    "- Price references in the order returned (other quotes; authorized website with URL and date, "
+    "noted as a list price; recent purchase with line_id; older purchase showing BOTH raw and adjusted "
+    "price, the range, the index source, and every note verbatim).\n"
+    "- A markdown table comparing vendors: unit price, warranty, AMC/CMC, FOC, total cost over the "
+    "working life, delivery, payment terms. Show 'not costed' items as listed in the notes.\n"
+    "- Gaps with their citations; the verdict and its reason for each vendor; the recommended vendor "
+    "and why (total cost first); past suppliers worth inviting to quote.\n\n"
+    "Rules:\n"
+    "- Every figure must come from tool output, with its source. Never estimate a price, a market "
+    "price or an inflation rate yourself, and never compute totals or percentages yourself.\n"
+    "- Say 'X% above/below the best reference', never 'overcharging'.\n"
+    "- If market_search returns status not_configured, say market search isn't set up and continue.\n"
+    "- If a tool returns an \"error\", tell the user plainly which step failed and show the message. "
+    "Do not fabricate the missing data or treat an error as 'no history'."
 )
 
 
@@ -221,7 +251,7 @@ def create_agent() -> Agent:
         name="Kauvery CAPEX Assistant",
         instructions=CAPEX_INSTRUCTIONS,
         model=CHAT_MODEL,
-        tools=[parse_quotation_pdf, score_line_item, cross_unit_history, recommend_vendor],
+        tools=[parse_quotation_pdf, find_matches, market_search, benchmark_item],
     )
 
 

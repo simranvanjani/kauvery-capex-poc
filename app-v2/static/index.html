@@ -397,17 +397,27 @@
 
   // attach PDF -> upload -> auto-review
   const attachBtn=document.querySelector('.composer .attach');
-  const fileInput=document.createElement('input'); fileInput.type='file'; fileInput.accept='application/pdf,.pdf'; fileInput.hidden=true;
+  const fileInput=document.createElement('input'); fileInput.type='file'; fileInput.accept='application/pdf,.pdf'; fileInput.multiple=true; fileInput.hidden=true;
   document.body.appendChild(fileInput);
   if(attachBtn) attachBtn.addEventListener('click',()=>fileInput.click());
+  // One or more PDFs: several files in one upload are quotes from different vendors for the SAME
+  // requirement, reviewed and compared side by side.
   fileInput.addEventListener('change', async ()=>{
-    const f=fileInput.files[0]; if(!f) return;
-    addUser('Please review this quotation.', f.name);
+    const files=[...fileInput.files]; if(!files.length) return;
+    const many=files.length>1;
+    addUser(many ? 'Please compare these '+files.length+' quotations for the same requirement.' : 'Please review this quotation.',
+            files.map(f=>f.name).join(', '));
     const body = addBot('<p class="lead" style="color:var(--muted)">Uploading &amp; reviewing…</p>');
     try{
-      const up=await fetch('/api/upload',{method:'POST',headers:{'X-Filename':f.name,'Content-Type':'application/octet-stream'},body:f}); const uj=await up.json();
-      if(!uj.volume_path) throw new Error(uj.error||'upload failed');
-      const prompt='Please review this quotation PDF: '+uj.volume_path;
+      const paths=[];
+      for(const f of files){
+        const up=await fetch('/api/upload',{method:'POST',headers:{'X-Filename':f.name,'Content-Type':'application/octet-stream'},body:f}); const uj=await up.json();
+        if(!uj.volume_path) throw new Error((uj.error||'upload failed')+' ('+f.name+')');
+        paths.push(uj.volume_path);
+      }
+      const prompt = many
+        ? 'Please review and compare these vendor quotation PDFs for the same requirement: '+paths.join(', ')
+        : 'Please review this quotation PDF: '+paths[0];
       convo.push({role:'user', content:prompt});
       const r=await fetch('/api/chat',{method:'POST',headers:{'Content-Type':'application/json'},
         body:JSON.stringify({session_id:SESSION_ID, messages:convo})});

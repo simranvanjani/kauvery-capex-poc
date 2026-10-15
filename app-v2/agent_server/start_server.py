@@ -132,9 +132,9 @@ async def _chat(request: Request):
 @app.post("/api/upload")
 async def _upload(request: Request):
     data = await request.body()
-    fname = request.headers.get("x-filename", "quotation.pdf")
-    ext = ("." + fname.rsplit(".", 1)[-1]) if "." in fname else ".pdf"
-    path = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}/{uuid.uuid4().hex}{ext}"
+    # Only PDFs are accepted, and the stored name is always <uuid>.pdf so the path the agent receives
+    # matches parse_quotation_pdf's validation regardless of the user's original filename.
+    path = f"/Volumes/{CATALOG}/{SCHEMA}/{VOLUME}/{uuid.uuid4().hex}.pdf"
     # Raw PUT to the Files API as the app SERVICE PRINCIPAL (OBO was unreliable). SDK 0.140's
     # files.upload rejects every in-memory form (bytes lack .seekable(); BytesIO/BufferedReader hit
     # len() on a stream), so bypass the helper: a plain PUT with the raw bytes body works.
