@@ -39,7 +39,7 @@ JUDGE_SYSTEM = (
 LISTING_SYSTEM = (
     "You read product listings from authorized websites for hospital equipment. For each listing, "
     "decide whether it is the QUOTED item (exact / equivalent / variant / unrelated, same meaning as "
-    "for purchase matching) and extract ONLY what the listing states. If a value is not stated, use "
+    "for purchase matching) and keep ONLY what the listing states. If a value is not stated, use "
     "null. Never estimate a price. Return ONLY JSON: {\"listings\": [{\"url\": str, \"label\": str, "
     "\"reason\": str, \"listed_price_inr\": number|null, \"price_text\": str|null, \"includes_gst\": "
     "bool|null, \"seller\": str|null, \"warranty_months\": number|null, \"inclusions\": str|null, "
@@ -89,7 +89,7 @@ def judge(item: dict, candidates: list[dict]) -> dict:
 def judge_listings(item: dict, results: list[dict]) -> list[dict]:
     if not results:
         return []
-    brief = [{k: r.get(k) for k in ("url", "title", "snippet")} for r in results]
+    brief = [{k: v for k, v in r.items() if k not in ("domain", "fetched_at")} for r in results]
     out = ask_json(LISTING_SYSTEM, "QUOTED item:\n" + json.dumps(item, default=str) +
                    "\n\nLISTINGS:\n" + json.dumps(brief, default=str))
     by_url = {r["url"]: r for r in results}

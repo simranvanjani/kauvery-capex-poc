@@ -59,9 +59,9 @@ EXTRACT_MODEL    = "databricks-llama-4-maverick"    # item cards + PDF extractio
 # --- Market search (authorized websites only) -----------------------------------
 # Domains the app may search for current prices / official specs. Only these are ever searched.
 # Example: ["gem.gov.in", "philips.co.in"]. Add more later by inserting into capex_ai.market_allowlist.
+# Search runs on Databricks (ai_enrich web search, Beta) — no API key. A workspace admin may need to
+# enable web search in Previews, and the workspace needs cross-Geo processing outside US/EU.
 ALLOWED_DOMAINS  = []
-SEARCH_SECRET_SCOPE = "capex"         # secret scope + key holding the Tavily API key
-SEARCH_SECRET_KEY   = "tavily-api-key"
 
 # --- Conversation history + feedback ------------------------------------------
 LAKEBASE_PROJECT = "capex-v2"         # Lakebase project_id (lowercase + hyphens — NOT the display name)
@@ -259,17 +259,18 @@ for d in ALLOWED_DOMAINS:
 _allow = [r.domain for r in spark.sql(f"SELECT domain FROM {_A}.market_allowlist WHERE coalesce(enabled, true)").collect()]
 print("authorized websites:", _allow or "NONE — market search stays off until you add domains")
 
-# The search API key lives in a secret; the app reads it through a secret resource.
-SEARCH_KEY_PRESENT = False
-try:
-    SEARCH_KEY_PRESENT = any(s.key == SEARCH_SECRET_KEY for s in w.secrets.list_secrets(SEARCH_SECRET_SCOPE))
-except Exception:
-    pass
-if not SEARCH_KEY_PRESENT:
-    print(f"[market search off] secret {SEARCH_SECRET_SCOPE}/{SEARCH_SECRET_KEY} not found. To enable, run once:")
-    print(f"  databricks secrets create-scope {SEARCH_SECRET_SCOPE}")
-    print(f"  databricks secrets put-secret {SEARCH_SECRET_SCOPE} {SEARCH_SECRET_KEY}")
-    print("  then re-run §7. The app works without it; reviews just skip current market prices.")
+# Smoke-test Databricks web search (ai_enrich + web_search, restricted to the allowlist).
+import json
+if _allow:
+    try:
+        _r = spark.sql("""SELECT CAST(ai_enrich('Philips IntelliVue MX450 patient monitor', '["product_name", "source_url"]',
+                            :ks, map('enableRationale', 'false')) AS STRING) AS r""",
+                       args={"ks": json.dumps([{"type": "web_search", "config": {"allowed_domains": _allow}}])}).first().r
+        print("web search OK:", (_r or "")[:300])
+    except Exception as e:
+        print(f"[market search unavailable] ai_enrich web search failed here: {_brief(e)}\n"
+              "  Ask a workspace admin to enable web search (Previews) and cross-Geo processing. "
+              "The app works without it; reviews just skip current market prices.")
 
 # COMMAND ----------
 
@@ -311,15 +312,13 @@ _env = [
     ("CHAT_PROXY_TIMEOUT_SECONDS", "300"),
     ("CATALOG", CATALOG), ("SCHEMA", SCHEMA), ("AI_SCHEMA", AI_SCHEMA), ("VOLUME", VOLUME),
     ("VS_INDEX", VS_INDEX), ("CHAT_MODEL", CHAT_MODEL), ("EXTRACT_MODEL", EXTRACT_MODEL),
-    ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA), ("SEARCH_PROVIDER", "tavily"),
+    ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA),
 ]
 app_yaml = 'command: ["uv", "run", "start-server"]\n'
 app_yaml += "# Generated from install_capex §1 — edit §1 and re-run; do not hand-edit.\n\nenv:\n"
 for k, v in _env:
     app_yaml += f'  - name: {k}\n    value: "{v}"\n'
 app_yaml += '  - name: DATABRICKS_WAREHOUSE_ID\n    valueFrom: "sql-warehouse"\n'
-if SEARCH_KEY_PRESENT:
-    app_yaml += '  - name: TAVILY_API_KEY\n    valueFrom: "search-api-key"\n'
 
 WS_APP_PATH = None
 try:
@@ -343,9 +342,6 @@ res_list = [
         "database": f"projects/{LAKEBASE_PROJECT}/branches/production/databases/databricks-postgres",
         "permission": "CAN_CONNECT_AND_CREATE"}},
 ]
-if SEARCH_KEY_PRESENT:
-    res_list.append({"name": "search-api-key",
-                     "secret": {"scope": SEARCH_SECRET_SCOPE, "key": SEARCH_SECRET_KEY, "permission": "READ"}})
 
 def _grants(sp):
     """Least-privilege Unity Catalog grants for the app's service principal. The app never reads
@@ -405,7 +401,7 @@ else:
         # attach resources BEFORE deploy so the app's SP owns the Lakebase schema when it starts
         _api("PATCH", f"/api/2.0/apps/{APP_NAME}", body={"name": APP_NAME, "resources": res_list},
              query={"update_mask": "resources"})
-        print("attached resources (models, warehouse, Lakebase" + (", search key)" if SEARCH_KEY_PRESENT else ")"))
+        print("attached resources (models, warehouse, Lakebase)")
         _sp = _api("GET", f"/api/2.0/apps/{APP_NAME}").get("service_principal_client_id")
         if _sp:
             _grants(_sp)

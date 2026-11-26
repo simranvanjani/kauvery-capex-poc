@@ -28,11 +28,6 @@ variables:
   lakebase_project:
     description: Lakebase Autoscaling project_id for conversation history + feedback
     default: capex-v2
-  search_secret_scope:
-    description: Secret scope holding the market-search API key (Tavily)
-    default: capex
-  search_secret_key:
-    default: tavily-api-key
 
 resources:
   apps:
@@ -69,10 +64,6 @@ resources:
             value: ${var.extract_model}
           - name: LAKEBASE_SCHEMA
             value: "capex_hist"
-          - name: SEARCH_PROVIDER
-            value: "tavily"
-          - name: TAVILY_API_KEY
-            value_from: "search-api-key"
           - name: DATABRICKS_WAREHOUSE_ID
             value_from: "sql-warehouse"
 
@@ -94,11 +85,6 @@ resources:
           sql_warehouse:
             id: ${var.warehouse_id}
             permission: "CAN_USE"
-        - name: "search-api-key"                 # market search (authorized sites only)
-          secret:
-            scope: ${var.search_secret_scope}
-            key: ${var.search_secret_key}
-            permission: "READ"
         # Conversation history + feedback live in Lakebase (Autoscaling -> `postgres` resource key;
         # the legacy `database` key is for retired provisioned instances).
         - name: "postgres"

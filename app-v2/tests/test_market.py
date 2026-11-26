@@ -1,4 +1,6 @@
 """Unit tests for the two market-search rules: what may leave Databricks, and where it may go."""
+import json
+
 import pytest
 
 from agent_server import market as m
@@ -52,8 +54,49 @@ def test_normalise_domain():
     assert m.normalise_domain("https://WWW.Philips.co.in/path") == "philips.co.in"
 
 
-def test_not_configured_without_api_key(monkeypatch):
-    monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+def test_not_configured_without_allowlist(monkeypatch):
+    monkeypatch.setattr(m, "load_allowlist", lambda: [])
     res = m.search("VP-2000", ["single channel"])
     assert res["status"] == "not_configured"
     assert res["results"] == []
+
+
+def _enrich(listings, sources=(), err=None):
+    wrap = lambda d: {k: {"value": v} for k, v in d.items()}   # ai_enrich leaf shape with rationale off
+    return json.dumps({"response": {"listings": {"value": [wrap(x) for x in listings]}},
+                       "error_message": err, "metadata": {"sources": list(sources)}})
+
+
+def test_parse_enrich_keeps_only_allowlisted_listings():
+    raw = _enrich([{"source_url": "https://gem.gov.in/p/1", "product_name": "MX450", "listed_price_inr": 415000},
+                   {"source_url": "https://randomshop.com/mx450", "product_name": "MX450", "listed_price_inr": 1}],
+                  sources=["https://gem.gov.in/p/1", "https://randomshop.com/mx450"])
+    kept, returned, err = m.parse_enrich(raw, ALLOW)
+    assert err is None
+    assert [k["url"] for k in kept] == ["https://gem.gov.in/p/1"]
+    assert kept[0]["listed_price_inr"] == 415000 and kept[0]["domain"] == "gem.gov.in"
+    assert "https://randomshop.com/mx450" in returned       # logged as returned, but never kept
+
+
+def test_parse_enrich_drops_listings_without_a_source():
+    kept, _, _ = m.parse_enrich(_enrich([{"product_name": "MX450", "listed_price_inr": 1}]), ALLOW)
+    assert kept == []
+
+
+def test_parse_enrich_reports_errors():
+    kept, _, err = m.parse_enrich(_enrich([], err="web search unavailable"), ALLOW)
+    assert kept == [] and err == "web search unavailable"
+
+
+def test_unavailable_web_search_does_not_fail_the_review(monkeypatch):
+    monkeypatch.setattr(m, "load_allowlist", lambda: ["gem.gov.in"])
+    monkeypatch.setattr(m, "_cached", lambda q: None)
+    monkeypatch.setattr(m, "_log", lambda *a: None)
+    def boom(q, d):
+        raise RuntimeError("AI_FUNCTION_NOT_AVAILABLE")
+    monkeypatch.setattr(m, "_ai_enrich", boom)
+    assert m.search("VP-2000", [])["status"] == "unavailable"
+
+
+def test_schema_is_a_safe_sql_literal():
+    assert "'" not in m.ENRICH_SCHEMA and json.loads(m.ENRICH_SCHEMA)["listings"]["type"] == "array"

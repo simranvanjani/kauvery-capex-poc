@@ -257,7 +257,7 @@ def market_search(model_name: str, specs: list[str]) -> list[dict]:
 
 **Rule 2: only authorized websites are searched.** Two layers, so a provider error can't leak
 results through:
-1. The search request is restricted to the allowlisted domains (domain filter on the search API).
+1. The search request is restricted to the allowlisted domains (`allowed_domains` on `ai_enrich` web search).
 2. Every result is checked in code; anything whose address isn't on the allowlist is dropped before the LLM sees it. Pages are opened only from allowlisted addresses.
 
 **Allowlist.** Maintained by Kauvery's admins in a table, not in code:
@@ -281,9 +281,20 @@ inclusions, and the review notes such differences).
 catching a quote whose specs don't match the official model. Prices will mostly come from GeM and
 authorized distributors. Expect usable prices for some items, not all.
 
-**Provider.** Two options, to be confirmed in Kauvery's workspace:
-- Databricks' built-in web search tool (`system.ai.web_search`, beta). Domain restriction not yet confirmed; regional availability in Azure Central India to be checked.
-- A commercial search API with a domain filter (e.g. Tavily), its key stored in a Unity Catalog connection. The code-side allowlist check applies with either option.
+**Provider.** Databricks web search through the SQL AI Function `ai_enrich` (Beta), with a
+`web_search` knowledge source restricted by `allowed_domains`. It runs on the app's SQL warehouse,
+so there's no third-party API key or outbound call from the app. It returns the listings in a fixed
+schema, plus `metadata.sources`, and every listing URL is re-checked against the allowlist in code.
+Requirements:
+- available in Azure Central India with cross-Geo processing enabled, which the app already needs
+  for Claude and Llama
+- a workspace admin may need to turn on web search under Previews
+- not available in workspaces with the HIPAA compliance profile
+- the model writes the search queries from the input, and they go to Databricks' search provider,
+  so the input is only the model name and specs
+
+If web search is unavailable, the tool returns `unavailable` and the review continues with the
+other price references.
 
 ### 5.7 Vendor comparison and recommendation
 
@@ -396,7 +407,7 @@ catalog, or the allowlist.
 | Build `item_catalog` | Batch `ai_query` over history, then incremental after each gold refresh |
 | Create search index | Vector Search endpoint + Delta Sync index on `item_catalog` |
 | Create allowlist + audit log tables | Admin-maintained allowlist; append-only query log |
-| Configure market search | Built-in web search tool, or a search API key in a Unity Catalog connection |
+| Configure market search | Load the allowlist; confirm `ai_enrich` web search is enabled (Previews, cross-Geo) |
 | Create benchmark functions | Price index, total cost, vendor comparison |
 
 **Refresh.** After each gold refresh, a small scheduled job adds item cards for new rows and updates
@@ -407,12 +418,11 @@ seconds each). Line items and quotes are processed in parallel; saved market res
 
 **Cost.** Removes an always-provisioned model serving endpoint. Adds a Vector Search endpoint, a
 one-time batch LLM pass over history (then incremental), one judge call per line item, and
-search-API usage.
+`ai_enrich` web search usage.
 
 **Requirements.** `vector_search()` runs on serverless or pro SQL warehouses (not classic). Change
-Data Feed must be enabled on `item_catalog` (the derived table, not gold). Market search needs either
-the built-in web search tool enabled in the workspace, or outbound access from the app to the chosen
-search API.
+Data Feed must be enabled on `item_catalog` (the derived table, not gold). Market search needs
+`ai_enrich` web search enabled in the workspace (Previews, cross-Geo processing).
 
 ---
 
@@ -426,7 +436,7 @@ search API.
 | Web list prices aren't comparable to negotiated rates | Shown as list prices with source; differences (GST, inclusions) called out |
 | Something other than model name and specs is sent out | Query built in code from two fields only; every query logged |
 | Results from non-authorized sites | Domain filter on the search request plus an allowlist check in code |
-| `vector_search()` and the built-in web search tool are in preview/beta | Python SDK path for search; commercial search API as fallback for market search |
+| `vector_search()` and `ai_enrich` web search are in preview/beta | Python SDK path for search; market search degrades to `unavailable` and reviews continue on quotes and history |
 
 ---
 
@@ -449,7 +459,7 @@ search API.
 | Q3 | Who provides the 30–50 labeled examples (and past multi-quote decisions)? | Required to sign off on accuracy |
 | Q4 | The allowlist: which manufacturer sites, distributors, and GeM? | Defines where market prices and specs can come from |
 | Q5 | Approval to send model name and specs (only) to the search provider | Market search sends this outside Databricks |
-| Q6 | Search provider: built-in Databricks tool or a commercial search API? | Depends on availability in the workspace and on domain restriction |
+| Q6 | Can a workspace admin enable web search (Previews) and cross-Geo processing? | Required for `ai_enrich` web search |
 | Q7 | Working life per item type (e.g. monitor 7 years, CT scanner 10) | Sets the total-cost period |
 | Q8 | Non-price factors that matter and their limits (delivery, payment terms, service support) | Drives the vendor ranking beyond total cost |
 | Q9 | Will the team upload all quotes for a requirement together? | Needed for side-by-side vendor comparison |

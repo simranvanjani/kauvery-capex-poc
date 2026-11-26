@@ -1,15 +1,17 @@
 """Restricted market search: current prices and official specs from AUTHORIZED websites only.
 
+Runs on Databricks: the SQL AI Function ai_enrich() with a web_search knowledge source, executed on
+the app's SQL warehouse. No third-party API key and no outbound call from the app itself.
+
 Two rules are enforced in code, never left to the LLM:
   1. Only the model name and specs leave Databricks. The query is built here from those two inputs;
      currency amounts are stripped, so a quoted price, vendor name or hospital detail can't be sent.
-  2. Only allowlisted domains are searched. The search request is restricted to the allowlist AND
-     every result is re-checked here; anything off-list is dropped before the LLM sees it.
+  2. Only allowlisted domains are searched. ai_enrich is called with allowed_domains = the allowlist
+     AND every returned listing URL is re-checked here; anything off-list is dropped before the LLM
+     sees it.
 
 Every query is written to an audit log (what was sent, where, what came back). Results are cached
-so a review is repeatable and the same search isn't paid for twice.
-
-Provider: Tavily (domain-filtered search API), key from the app secret resource TAVILY_API_KEY.
+so a review is repeatable and the same search isn't repeated.
 """
 from __future__ import annotations
 
@@ -20,9 +22,8 @@ import time
 from datetime import datetime, timezone
 from urllib.parse import urlparse
 
-PROVIDER = os.getenv("SEARCH_PROVIDER", "tavily")
-TAVILY_URL = "https://api.tavily.com/search"
-MAX_RESULTS = int(os.getenv("MARKET_MAX_RESULTS", "8"))
+PROVIDER = "databricks_ai_enrich_web_search"
+MAX_LISTINGS = int(os.getenv("MARKET_MAX_RESULTS", "8"))
 CACHE_DAYS = int(os.getenv("MARKET_CACHE_DAYS", "7"))
 ALLOWLIST_TTL_S = 300
 
@@ -32,6 +33,30 @@ _MONEY = re.compile(
     r"(₹|\$|€|£)\s*[\d,.]+|\b(rs\.?|inr|usd|lakhs?|lacs?|crores?|cr)\b\.?\s*[\d,.]*|[\d,.]+\s*(lakhs?|lacs?|crores?|/-)",
     re.IGNORECASE)
 _SAFE = re.compile(r"[^\w\s.\-+/\"'×x°%()]", re.UNICODE)
+_DOMAIN = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
+
+# Output schema for ai_enrich (a SQL string literal: must not contain single quotes).
+ENRICH_SCHEMA = json.dumps({"listings": {
+    "type": "array",
+    "description": "Listings of this exact product model found on the searched websites",
+    "items": {"type": "object", "properties": {
+        "source_url": {"type": "string", "description": "Full URL of the page the listing is on"},
+        "product_name": {"type": "string"},
+        "model": {"type": "string"},
+        "seller": {"type": "string"},
+        "listed_price_inr": {"type": "number", "description": "Price as stated on the page, in INR; null if not stated"},
+        "price_text": {"type": "string", "description": "The price text exactly as shown on the page"},
+        "includes_gst": {"type": "boolean"},
+        "warranty": {"type": "string"},
+        "inclusions": {"type": "string"},
+        "key_specs": {"type": "string"},
+    }}}})
+ENRICH_INSTRUCTIONS = (
+    "The input is a hospital equipment model name and its technical specs. Find current listings of "
+    "this product on the searched websites (manufacturer, distributor or government procurement "
+    "pages). Report only what the pages state; use null for anything not stated. Never estimate or "
+    "convert a price. Every listing must include the source_url of the page it came from.")
+assert "'" not in ENRICH_SCHEMA
 
 
 # ---------------------------------------------------------------------------- rule 1: the query
@@ -111,44 +136,77 @@ def _store(query: str, results: list[dict]) -> None:
     for r in results:
         run_sql(f"""INSERT INTO {fq('market_results')} (query, url, domain, title, snippet, fetched_at)
                     VALUES (:q, :url, :domain, :title, :snippet, current_timestamp())""",
-                {"q": query, "url": r["url"], "domain": normalise_domain(urlparse(r["url"]).hostname),
-                 "title": (r.get("title") or "")[:500], "snippet": (r.get("content") or "")[:4000]})
+                {"q": query, "url": r["url"], "domain": r["domain"], "title": (r.get("title") or "")[:500],
+                 "snippet": json.dumps({k: v for k, v in r.items() if k not in ("url", "domain", "title")},
+                                       default=str)[:4000]})
 
 
-def _tavily(query: str, domains: list[str]) -> list[dict]:
-    import requests
-    key = os.getenv("TAVILY_API_KEY", "")
-    resp = requests.post(TAVILY_URL, timeout=30,
-                         headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
-                         json={"query": query, "include_domains": domains, "max_results": MAX_RESULTS,
-                               "search_depth": "advanced", "include_raw_content": False})
-    resp.raise_for_status()
-    return resp.json().get("results") or []
+def _unwrap(v):
+    """ai_enrich returns every leaf as {value} or {rationale, value}; reduce to plain values."""
+    if isinstance(v, dict):
+        if "value" in v and set(v) <= {"value", "rationale"}:
+            return _unwrap(v["value"])
+        return {k: _unwrap(x) for k, x in v.items()}
+    if isinstance(v, list):
+        return [_unwrap(x) for x in v]
+    return v
+
+
+def parse_enrich(raw, allowlist: list[str]) -> tuple[list[dict], list[str], str | None]:
+    """ai_enrich VARIANT (JSON) -> (allowlisted listings, every URL returned, error message)."""
+    data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    if data.get("error_message"):
+        return [], [], str(data["error_message"])
+    resp = _unwrap(data.get("response") or {})
+    listings = [x for x in (resp.get("listings") or []) if isinstance(x, dict)]
+    sources = [str(s) for s in ((data.get("metadata") or {}).get("sources") or [])]
+    returned = sources + [str(x.get("source_url") or "") for x in listings]
+    kept = []
+    for x in listings:
+        url = str(x.get("source_url") or "")
+        if not host_allowed(url, allowlist):   # second check: never trust the search filter alone
+            continue
+        kept.append({"url": url, "domain": normalise_domain(urlparse(url).hostname),
+                     "title": x.get("product_name"), **{k: v for k, v in x.items() if k != "source_url"}})
+    return kept[:MAX_LISTINGS], returned, None
+
+
+def _ai_enrich(query: str, domains: list[str]):
+    from agent_server.db import run_sql
+    sources = json.dumps([{"type": "web_search", "config": {"allowed_domains": domains}}])
+    rows = run_sql(f"""SELECT CAST(ai_enrich(:q, '{ENRICH_SCHEMA}', :sources,
+                              map('instructions', :ins, 'enableRationale', 'false')) AS STRING) AS r""",
+                   {"q": query, "sources": sources, "ins": ENRICH_INSTRUCTIONS})
+    return rows[0]["r"] if rows else None
 
 
 def search(model_name: str, specs: list[str] | None) -> dict:
-    """Run one restricted search. Returns allowlisted results only (title, url, snippet, fetched_at)."""
+    """Run one restricted search. Returns allowlisted listings only (url, product, price as stated)."""
     query = build_query(model_name, specs)
-    if PROVIDER == "tavily" and not os.getenv("TAVILY_API_KEY"):
-        return {"status": "not_configured", "query": query, "results": [],
-                "message": "Market search is not set up: no search API key is attached to the app."}
-    domains = load_allowlist()
+    domains = [d for d in load_allowlist() if _DOMAIN.match(d)]
     if not domains:
         return {"status": "not_configured", "query": query, "results": [],
                 "message": "No authorized websites are configured (capex_ai.market_allowlist is empty)."}
     hit = _cached(query)
     if hit:
         _log(query, domains, [r["url"] for r in hit], [r["url"] for r in hit], "cache_hit")
-        return {"status": "ok", "query": query, "cached": True,
-                "results": [{**r, "fetched_at": str(r.get("fetched_at"))} for r in hit]}
-    if PROVIDER != "tavily":
-        raise RuntimeError(f"unsupported SEARCH_PROVIDER {PROVIDER!r}")
-    raw = _tavily(query, domains)
-    kept = filter_results(raw, domains)          # second check: never trust the provider's filter alone
-    _log(query, domains, [r.get("url", "") for r in raw], [r["url"] for r in kept], "ok")
+        results = []
+        for r in hit:
+            extra = json.loads(r.get("snippet") or "{}")
+            results.append({"url": r["url"], "domain": r["domain"], "title": r["title"], **extra,
+                            "fetched_at": str(r.get("fetched_at"))})
+        return {"status": "ok", "query": query, "cached": True, "results": results}
+    try:
+        raw = _ai_enrich(query, domains)
+    except Exception as e:  # noqa: BLE001 — e.g. web search not enabled in this region/workspace
+        _log(query, domains, [], [], "unavailable")
+        return {"status": "unavailable", "query": query, "results": [],
+                "message": f"Databricks web search is not available here: {str(e)[:300]}"}
+    kept, returned, err = parse_enrich(raw, domains)
+    _log(query, domains, returned, [r["url"] for r in kept], "error" if err else "ok")
+    if err:
+        return {"status": "error", "query": query, "results": [], "message": err[:300]}
     _store(query, kept)
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return {"status": "ok", "query": query, "cached": False,
-            "results": [{"url": r["url"], "domain": normalise_domain(urlparse(r["url"]).hostname),
-                         "title": r.get("title"), "snippet": r.get("content"), "fetched_at": now}
-                        for r in kept]}
+            "results": [{**r, "fetched_at": now} for r in kept]}

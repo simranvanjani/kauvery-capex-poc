@@ -240,7 +240,8 @@ CAPEX_INSTRUCTIONS = (
     "- Every figure must come from tool output, with its source. Never estimate a price, a market "
     "price or an inflation rate yourself, and never compute totals or percentages yourself.\n"
     "- Say 'X% above/below the best reference', never 'overcharging'.\n"
-    "- If market_search returns status not_configured, say market search isn't set up and continue.\n"
+    "- If market_search returns status not_configured, unavailable or error, say current market prices "
+    "couldn't be checked (give the message) and continue with the other price references.\n"
     "- If a tool returns an \"error\", tell the user plainly which step failed and show the message. "
     "Do not fabricate the missing data or treat an error as 'no history'."
 )
