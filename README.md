@@ -7,7 +7,23 @@ compare to Kauvery's own purchase history?*
 It is built around a **custom, retrainable ML model** (scikit-learn + MLflow, registered to Unity
 Catalog) — not a read-only Genie/agent — per the customer's stated preference.
 
-## One notebook, one run
+## LLM-matching app (app-v2) — quick install with synthetic data
+
+1. Run [`notebooks/synthetic_data_generator.py`](notebooks/synthetic_data_generator.py) (widgets: catalog,
+   schema, ai_schema, volume). It writes synthetic PO history with built-in price inflation to
+   `<catalog>.<schema>.extracted_pdf_datas`, working-life defaults, and sample quote PDFs under
+   `/Volumes/<catalog>/<schema>/<volume>/sample_quotes/`. It refuses to overwrite a real history table.
+2. Run [`install/install_capex.py`](install/install_capex.py) with the same names in §1.
+
+Scoring notes:
+- **Inflation:** every historical price is brought to today's terms (observed index where it covers,
+  `INFLATION_PCT` %/yr for uncovered months). Each offer is scored on the worse of *vs best competing
+  quote* and *vs inflation-adjusted Kauvery purchase*.
+- **New items:** compared with Siemens Healthineers, GE HealthCare, Medtronic, Philips, Stryker, Olympus,
+  Canon Medical, Dräger, Mindray and Sony Medical — searched on their official domains only
+  (`capex_ai.oem_reference_sites`); every comparison point carries its source URL, uncited points are dropped.
+
+## One notebook, one run (legacy ML-model demo)
 
 Everything installs from a single notebook: [`notebooks/capex_phase2_demo.py`](notebooks/capex_phase2_demo.py).
 
