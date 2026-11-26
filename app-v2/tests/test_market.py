@@ -100,3 +100,50 @@ def test_unavailable_web_search_does_not_fail_the_review(monkeypatch):
 
 def test_schema_is_a_safe_sql_literal():
     assert "'" not in m.ENRICH_SCHEMA and json.loads(m.ENRICH_SCHEMA)["listings"]["type"] == "array"
+
+
+def _oem(products, err=None):
+    wrap = lambda d: {k: {"value": v} for k, v in d.items()}
+    return json.dumps({"response": {"products": {"value": [wrap(x) for x in products]}},
+                       "error_message": err, "metadata": {"sources": []}})
+
+
+def test_oem_keeps_only_the_manufacturers_own_site_and_cited_points():
+    raw = _oem([
+        {"source_url": "https://www.mindray.com/en/products/patient-monitoring/bedside/epm-12m",
+         "product_name": "ePM 12M", "points": [
+             {"point": "12.1 inch touchscreen", "source_url": "https://www.mindray.com/en/products/x"},
+             {"point": "Cheaper than rivals", "source_url": "https://randomblog.com/review"},
+             {"point": "No citation"}]},
+        {"source_url": "https://www.philips.co.in/healthcare/x", "product_name": "Not Mindray's page"},
+    ])
+    kept, _, err = m.parse_oem(raw, "Mindray", ["mindray.com"])
+    assert err is None and len(kept) == 1
+    p = kept[0]
+    assert p["manufacturer"] == "Mindray" and p["source_kind"] == "oem_official"
+    assert p["points"] == [{"point": "12.1 inch touchscreen", "source_url": "https://www.mindray.com/en/products/x"}]
+
+
+def test_default_oem_sites_cover_the_ten_reference_manufacturers():
+    assert len(m.DEFAULT_OEM_SITES) == 10
+    for domains in m.DEFAULT_OEM_SITES.values():
+        assert all(m._DOMAIN.match(d) for d in domains)
+
+
+def test_oem_search_runs_every_manufacturer_and_survives_failures(monkeypatch):
+    monkeypatch.setattr(m, "load_oem_sites", lambda: {"Mindray": ["mindray.com"], "Stryker": ["stryker.com"]})
+    monkeypatch.setattr(m, "_cached", lambda q: None)
+    monkeypatch.setattr(m, "_log", lambda *a: None)
+    monkeypatch.setattr(m, "_store", lambda *a: None)
+    def fake(q, d):
+        if d == ["stryker.com"]:
+            raise RuntimeError("boom")
+        return _oem([{"source_url": "https://www.mindray.com/p", "product_name": "P"}])
+    monkeypatch.setattr(m, "_ai_enrich_oem", fake)
+    res = m.oem_search("patient monitor", ["12 inch"])
+    st = {x["manufacturer"]: x["status"] for x in res["manufacturers"]}
+    assert st == {"Mindray": "ok", "Stryker": "unavailable"} and res["status"] == "ok"
+
+
+def test_oem_schema_is_a_safe_sql_literal():
+    assert "'" not in m.OEM_SCHEMA

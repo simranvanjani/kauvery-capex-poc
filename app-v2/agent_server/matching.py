@@ -98,8 +98,13 @@ def judge_listings(item: dict, results: list[dict]) -> list[dict]:
         src = by_url.get(lst.get("url"))
         if src is None:
             continue   # only listings that actually came back from the allowlisted search
-        listings.append({**lst, "label": str(lst.get("label", "")).lower(), "domain": src.get("domain"),
-                         "title": src.get("title"), "fetched_at": src.get("fetched_at")})
+        row = {**lst, "label": str(lst.get("label", "")).lower(), "domain": src.get("domain"),
+               "title": src.get("title"), "fetched_at": src.get("fetched_at")}
+        if src.get("source_kind") == "oem_official":
+            # manufacturer, cited points and price come from the code-checked search result, not the judge
+            row.update({k: src.get(k) for k in ("manufacturer", "source_kind", "points", "model",
+                                                "product_name", "key_specs", "listed_price_inr", "price_text")})
+        listings.append(row)
     return listings
 
 

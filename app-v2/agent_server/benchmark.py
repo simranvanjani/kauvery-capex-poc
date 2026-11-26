@@ -6,8 +6,18 @@ unit-tested — the LLM explains these results, it never produces a number itsel
 Prices are compared against the best available evidence, in order of trust:
   1. other quotes for the same requirement
   2. current prices from authorized websites (market search)
-  3. Kauvery's recent purchases (exact / equivalent matches)
-  4. Kauvery's older purchases, adjusted with an OBSERVED price index (no assumed inflation rate)
+  3. Kauvery's recent purchases (exact / equivalent matches), inflated to today
+  4. Kauvery's older purchases, inflated to today
+
+Inflation: every historical price is brought to today's terms before it is compared or scored.
+An OBSERVED price index (Kauvery repeat purchases, or a Kauvery-loaded external index such as WPI)
+is used for the period it covers; any months it does not cover (after its last quarter, or the whole
+period when there is no index) are inflated at INFLATION_PCT per year — a configured rate, always
+labelled as assumed. Set INFLATION_PCT=0 to disable the assumed-rate fallback.
+
+Scoring: an offer is judged on the WORSE of (a) total cost vs the best competing quote and (b) unit
+price vs the inflation-adjusted Kauvery purchase, so an offer that is the cheapest of several
+inflated quotes still gets flagged against what Kauvery paid (in today's money).
 """
 from __future__ import annotations
 
@@ -24,6 +34,7 @@ STALE_INDEX_MONTHS = int(os.getenv("STALE_INDEX_MONTHS", "6"))    # index older 
 MIN_INDEX_OBS = int(os.getenv("MIN_INDEX_OBS", "3"))              # observations needed per period
 DEFAULT_WORKING_LIFE = float(os.getenv("WORKING_LIFE_YEARS", "7"))
 MAX_DELIVERY_DAYS = int(os.getenv("MAX_DELIVERY_DAYS", "0")) or None
+INFLATION_PCT = float(os.getenv("INFLATION_PCT", "5.0"))         # assumed %/yr, only where no index covers
 
 BENCHMARK_LABELS = ("exact", "equivalent")   # only these drive price figures; variants are reference only
 
@@ -160,13 +171,59 @@ def adjust_price(price: float, purchased: date, idx: PriceIndex, today: date) ->
             "index_source": idx.source, "observations": n, "confidence": confidence, "notes": notes}
 
 
+def _quarter_end(q: tuple) -> date:
+    return date(q[0], q[1] * 3, 28)
+
+
+def inflate_to_today(price: float, purchased: date, idx: PriceIndex | None, today: date,
+                     inflation_pct: float = INFLATION_PCT) -> dict:
+    """Bring a historical price to today's terms.
+
+    1. Observed index (if any) for the period it covers -> price in the index's latest-quarter terms.
+    2. Months not covered by the index (or the whole period when there is no index) -> compounded at
+       the assumed annual `inflation_pct`. Every step is listed so the review can show its working."""
+    steps, notes = [], []
+    point, rng, start = float(price), None, purchased
+    confidence, n, source = "low", 0, None
+    if idx:
+        adj = adjust_price(price, purchased, idx, today)
+        point, rng = adj["adjusted_price"], adj["range"]
+        n, source, confidence = adj["observations"], adj["index_source"], adj["confidence"]
+        notes += [x for x in adj["notes"] if "unknown" not in x]
+        steps.append({"method": "observed price index", "source": idx.source,
+                      "from_period": adj["purchase_period"], "to_period": adj["index_latest_period"],
+                      "factor": round(point / price, 4) if price else None})
+        start = max(purchased, _quarter_end(idx.latest))
+    gap = max(0, months_between(start, today))
+    if gap and inflation_pct > 0:
+        f = (1 + inflation_pct / 100) ** (gap / 12)
+        point = point * f
+        rng = [round(x * f, 2) for x in rng] if rng else None
+        steps.append({"method": "assumed inflation rate", "rate_pct_per_year": inflation_pct,
+                      "from": start.isoformat(), "to": today.isoformat(), "months": gap,
+                      "factor": round(f, 4)})
+        notes.append(f"{gap} months ({start.isoformat()} to {today.isoformat()}) not covered by an observed "
+                     f"index; inflated at the assumed {inflation_pct:g}% per year (INFLATION_PCT).")
+        if not idx or gap > STALE_INDEX_MONTHS:
+            confidence = "low"
+    elif gap > STALE_INDEX_MONTHS:
+        notes.append(f"Price movement since {start.isoformat()} is unknown and the assumed inflation rate "
+                     "is disabled (INFLATION_PCT=0). Treat as an old reference only.")
+        confidence = "none" if not idx else "low"
+    return {"raw_price": round(float(price), 2), "adjusted_price": round(point, 2),
+            "inflation_factor": round(point / price, 4) if price else None, "range": rng,
+            "purchase_date": purchased.isoformat(), "steps": steps, "index_source": source,
+            "observations": n, "confidence": confidence, "notes": notes}
+
+
 # ---------------------------------------------------------------------------- price references
 def _benchmark_rows(matches: list[dict]) -> list[dict]:
     return [m for m in matches if m.get("label") in BENCHMARK_LABELS and to_float(m.get("unit_rate"))]
 
 
 def price_references(offer: dict, other_offers: list[dict], market: list[dict], matches: list[dict],
-                     indexes: list[PriceIndex], today: date) -> list[dict]:
+                     indexes: list[PriceIndex], today: date,
+                     inflation_pct: float = INFLATION_PCT) -> list[dict]:
     """All usable price references for one offer, ordered by trust (tier 1 first)."""
     refs = []
     others = [o for o in other_offers if to_float(o.get("unit_rate"))]
@@ -177,7 +234,9 @@ def price_references(offer: dict, other_offers: list[dict], market: list[dict], 
     listed = [m for m in market if m.get("label") in BENCHMARK_LABELS and to_float(m.get("listed_price_inr"))]
     if listed:
         best = min(listed, key=lambda m: to_float(m["listed_price_inr"]))
-        refs.append({"tier": 2, "source": "authorized website (list price)",
+        official = best.get("source_kind") == "oem_official"
+        refs.append({"tier": 2, "source": (f"{best.get('manufacturer')} official website (list price)" if official
+                                           else "authorized website (list price)"),
                      "price": to_float(best["listed_price_inr"]), "url": best.get("url"),
                      "fetched_at": best.get("fetched_at")})
     dated = sorted(((parse_date(m.get("po_date")), m) for m in _benchmark_rows(matches)),
@@ -187,20 +246,15 @@ def price_references(offer: dict, other_offers: list[dict], market: list[dict], 
         d, m = dated[0]
         base = {"line_id": m.get("line_id"), "vendor": m.get("vendor_name"),
                 "unit": m.get("unit_name"), "date": d.isoformat()}
-        if months_between(d, today) <= RECENT_MONTHS:
-            refs.append({"tier": 3, "source": "Kauvery recent purchase",
-                         "price": to_float(m["unit_rate"]), **base})
-        else:
-            idx = next((i for i in indexes if i), None)
-            if idx:
-                adj = adjust_price(to_float(m["unit_rate"]), d, idx, today)
-                refs.append({"tier": 4, "source": "Kauvery older purchase, adjusted",
-                             "price": adj["adjusted_price"], "adjustment": adj, **base})
-            else:
-                refs.append({"tier": 4, "source": "Kauvery older purchase, NOT adjusted",
-                             "price": to_float(m["unit_rate"]), "confidence": "none",
-                             "notes": ["Not enough price data to measure movement since this "
-                                       "purchase. Treat as an old reference only."], **base})
+        recent = months_between(d, today) <= RECENT_MONTHS
+        idx = next((i for i in indexes if i), None)
+        adj = inflate_to_today(to_float(m["unit_rate"]), d, idx, today, inflation_pct)
+        adjusted = adj["inflation_factor"] not in (None, 1.0)
+        label = "Kauvery recent purchase" if recent else "Kauvery older purchase"
+        refs.append({"tier": 3 if recent else 4,
+                     "source": f"{label}, {'inflation-adjusted' if adjusted else 'NOT adjusted'}",
+                     "price": adj["adjusted_price"], "raw_price": adj["raw_price"],
+                     "confidence": adj["confidence"], "adjustment": adj, "notes": adj["notes"], **base})
     return refs
 
 
@@ -314,7 +368,7 @@ def verdict(variance: float | None, gaps: list[dict]) -> dict:
 # ---------------------------------------------------------------------------- whole item
 def assess_item(offers: list[dict], matches: list[dict], market: list[dict],
                 indexes: list[PriceIndex], life_years: float | None = None,
-                today: date | None = None) -> dict:
+                today: date | None = None, inflation_pct: float = INFLATION_PCT) -> dict:
     """Benchmark every vendor's offer for ONE requirement and rank the vendors."""
     today = today or date.today()
     life = life_years or DEFAULT_WORKING_LIFE
@@ -322,7 +376,7 @@ def assess_item(offers: list[dict], matches: list[dict], market: list[dict],
     results = []
     for i, offer in enumerate(offers):
         others = offers[:i] + offers[i + 1:]
-        refs = price_references(offer, others, market, matches, indexes, today)
+        refs = price_references(offer, others, market, matches, indexes, today, inflation_pct)
         tco = total_cost(offer, life, amc_pct)
         gaps = gap_check(offer, matches)
         variance, basis = None, None
@@ -333,6 +387,12 @@ def assess_item(offers: list[dict], matches: list[dict], market: list[dict],
         elif refs and refs[0]["price"]:
             variance = (to_float(offer.get("unit_rate")) or 0) / refs[0]["price"] - 1
             basis = f"unit price vs {refs[0]['source']}"
+        rate = to_float(offer.get("unit_rate")) or 0
+        hist = next((r for r in refs if r["tier"] in (3, 4) and r["price"]), None)
+        hist_var = round(rate / hist["price"] - 1, 4) if hist and rate else None
+        scored, scored_basis = variance, basis
+        if hist_var is not None and (scored is None or hist_var > scored):
+            scored, scored_basis = hist_var, f"unit price vs {hist['source']} ({hist['date']})"
         flags = []
         dd = to_float(offer.get("delivery_lead_days"))
         if MAX_DELIVERY_DAYS and dd and dd > MAX_DELIVERY_DAYS:
@@ -340,7 +400,10 @@ def assess_item(offers: list[dict], matches: list[dict], market: list[dict],
         results.append({"vendor_name": offer.get("vendor_name"), "unit_rate": to_float(offer.get("unit_rate")),
                         "price_references": refs, "total_cost": tco, "gaps": gaps,
                         "variance": None if variance is None else round(variance, 4),
-                        "variance_basis": basis, "limit_flags": flags, **verdict(variance, gaps)})
+                        "variance_basis": basis,
+                        "variance_vs_inflation_adjusted_history": hist_var,
+                        "scored_variance": None if scored is None else round(scored, 4),
+                        "scored_basis": scored_basis, "limit_flags": flags, **verdict(scored, gaps)})
     ranked = sorted(results, key=lambda r: (bool(r["limit_flags"]), r["total_cost"]["total"] or float("inf")))
     quoted = {str(o.get("vendor_name", "")).strip().lower() for o in offers}
     past = defaultdict(list)
@@ -361,4 +424,5 @@ def assess_item(offers: list[dict], matches: list[dict], market: list[dict],
             "recommended_vendor": ranked[0]["vendor_name"] if len(ranked) > 1 else None,
             "ranking": [r["vendor_name"] for r in ranked],
             "past_suppliers_to_invite": invite, "working_life_years": life,
-            "historical_amc_pct": round(amc_pct, 4) if amc_pct else None}
+            "historical_amc_pct": round(amc_pct, 4) if amc_pct else None,
+            "inflation_pct_assumed": inflation_pct}

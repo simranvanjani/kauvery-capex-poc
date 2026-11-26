@@ -63,6 +63,29 @@ EXTRACT_MODEL    = "databricks-llama-4-maverick"    # item cards + PDF extractio
 # enable web search in Previews, and the workspace needs cross-Geo processing outside US/EU.
 ALLOWED_DOMAINS  = []
 
+# --- New items: reference manufacturers (official websites only) ---------------------
+# When a quoted item was never bought before, it is compared with comparable products from these
+# manufacturers, searched ONLY on their official domains; every point carries its source URL.
+# Stored in capex_ai.oem_reference_sites (edit that table later to add/remove manufacturers).
+OEM_REFERENCE_SITES = {
+    "Siemens Healthineers":    ["siemens-healthineers.com"],
+    "GE HealthCare":           ["gehealthcare.com", "gehealthcare.in"],
+    "Medtronic":               ["medtronic.com"],
+    "Philips Healthcare":      ["philips.com", "philips.co.in"],
+    "Stryker":                 ["stryker.com"],
+    "Olympus Medical":         ["olympus-global.com", "olympusamerica.com", "olympus-ap.com"],
+    "Canon Medical Systems":   ["medical.canon"],
+    "Dräger":                  ["draeger.com"],
+    "Mindray":                 ["mindray.com"],
+    "Sony (Medical Division)": ["pro.sony"],
+}
+
+# --- Inflation ------------------------------------------------------------------
+# Historical prices are always brought to today's terms before scoring: an observed index (your repeat
+# purchases or price_index_external) where it covers, and this assumed annual rate for any months it
+# doesn't. 0 disables the assumed-rate fallback.
+INFLATION_PCT    = 5.0
+
 # --- Conversation history + feedback ------------------------------------------
 LAKEBASE_PROJECT = "capex-v2"         # Lakebase project_id (lowercase + hyphens — NOT the display name)
 
@@ -227,11 +250,14 @@ except NotFound:
 # MAGIC - `price_index_external` *(optional)* — an external index you load (e.g. India WPI), used when your
 # MAGIC   own repeat purchases are too few to measure price movement for an item type. Use `item_type = '*'`
 # MAGIC   for an all-items series.
+# MAGIC - `oem_reference_sites` — reference manufacturers and their official domains, for comparing items
+# MAGIC   never bought before (seeded from §1).
 # MAGIC - `item_working_life` *(optional)* — working life in years per item type, for total cost of
 # MAGIC   ownership (default 7 years when an item type isn't listed).
 
 # COMMAND ----------
 
+import re
 _A = f"{CATALOG}.{AI_SCHEMA}"
 spark.sql(f"""CREATE TABLE IF NOT EXISTS {_A}.market_allowlist (
   domain STRING NOT NULL, source_type STRING, purpose STRING, enabled BOOLEAN, added_by STRING, added_at TIMESTAMP)
@@ -247,8 +273,20 @@ spark.sql(f"""CREATE TABLE IF NOT EXISTS {_A}.price_index_external (
   COMMENT 'Optional external price index (e.g. WPI). item_type = * for all items'""")
 spark.sql(f"""CREATE TABLE IF NOT EXISTS {_A}.item_working_life (
   item_type STRING, working_life_years DOUBLE) COMMENT 'Working life per item type for total cost of ownership'""")
+spark.sql(f"""CREATE TABLE IF NOT EXISTS {_A}.oem_reference_sites (
+  manufacturer STRING NOT NULL, domain STRING NOT NULL, enabled BOOLEAN, added_at TIMESTAMP)
+  COMMENT 'Reference manufacturers + their OFFICIAL domains, used to compare items never bought before'""")
+for _m, _ds in OEM_REFERENCE_SITES.items():
+    for _d in _ds:
+        assert re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", _d), f"not a domain: {_d!r}"
+        spark.sql(f"""MERGE INTO {_A}.oem_reference_sites t
+                      USING (SELECT :m AS manufacturer, :d AS domain) s
+                      ON t.manufacturer = s.manufacturer AND t.domain = s.domain
+                      WHEN NOT MATCHED THEN INSERT (manufacturer, domain, enabled, added_at)
+                      VALUES (s.manufacturer, s.domain, true, current_timestamp())""", args={"m": _m, "d": _d})
+display(spark.sql(f"SELECT manufacturer, collect_list(domain) AS official_domains FROM {_A}.oem_reference_sites "
+                  "WHERE coalesce(enabled, true) GROUP BY 1 ORDER BY 1"))
 
-import re
 for d in ALLOWED_DOMAINS:
     _d = re.sub(r"^https?://|^www\.|/.*$", "", d.strip().lower())
     assert re.fullmatch(r"[a-z0-9.-]+\.[a-z]{2,}", _d), f"not a domain: {d!r}"
@@ -312,7 +350,7 @@ _env = [
     ("CHAT_PROXY_TIMEOUT_SECONDS", "300"),
     ("CATALOG", CATALOG), ("SCHEMA", SCHEMA), ("AI_SCHEMA", AI_SCHEMA), ("VOLUME", VOLUME),
     ("VS_INDEX", VS_INDEX), ("CHAT_MODEL", CHAT_MODEL), ("EXTRACT_MODEL", EXTRACT_MODEL),
-    ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA),
+    ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA), ("INFLATION_PCT", str(INFLATION_PCT)),
 ]
 app_yaml = 'command: ["uv", "run", "start-server"]\n'
 app_yaml += "# Generated from install_capex §1 — edit §1 and re-run; do not hand-edit.\n\nenv:\n"
@@ -356,6 +394,7 @@ def _grants(sp):
         f"GRANT SELECT ON TABLE {_A}.market_allowlist TO `{sp}`",
         f"GRANT SELECT ON TABLE {_A}.price_index_external TO `{sp}`",
         f"GRANT SELECT ON TABLE {_A}.item_working_life TO `{sp}`",
+        f"GRANT SELECT ON TABLE {_A}.oem_reference_sites TO `{sp}`",
         f"GRANT SELECT, MODIFY ON TABLE {_A}.market_search_log TO `{sp}`",
         f"GRANT SELECT, MODIFY ON TABLE {_A}.market_results TO `{sp}`",
     ]

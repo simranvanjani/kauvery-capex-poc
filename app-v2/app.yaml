@@ -31,5 +31,8 @@ env:
   # Lakebase schema the app SP creates & OWNS on startup (conversation history + feedback).
   - name: LAKEBASE_SCHEMA
     value: "capex_hist"
+  # Assumed %/yr inflation for months no observed price index covers (0 = off).
+  - name: INFLATION_PCT
+    value: "5.0"
   # Market search: Databricks ai_enrich web search on the SQL warehouse, restricted to
   # capex_ai.market_allowlist. No API key needed.

@@ -127,7 +127,7 @@ def find_matches(item_description: str, make_brand: str = "", model_no: str = ""
     except Exception as e:  # noqa: BLE001
         return _err("could not search Kauvery's purchase history", e)
     types = Counter(m.get("item_type") for m in res["matches"] if m.get("item_type"))
-    mid = _put_ctx({"item": item, "matches": res["matches"], "listings": [],
+    mid = _put_ctx({"item": item, "matches": res["matches"], "listings": [], "oem": [],
                     "item_type": types.most_common(1)[0][0] if types else None})
     keep = ("line_id", "label", "reason", "spec_differences", "canonical_name", "vendor_name",
             "unit_name", "po_date", "unit_rate", "warranty_months")
@@ -158,6 +158,34 @@ def market_search(match_id: str, model_name: str, specs: list[str]) -> str:
                        "listings": listings}, default=str)
 
 
+@function_tool(strict_mode=False)
+def oem_comparison(match_id: str, product_type: str, specs: list[str]) -> str:
+    """For a NEW item (find_matches outcome new_item_with_alternatives or new_item_no_history): compare
+    it with comparable products from the reference manufacturers (Siemens Healthineers, GE HealthCare,
+    Medtronic, Philips Healthcare, Stryker, Olympus Medical, Canon Medical Systems, Dräger, Mindray,
+    Sony Medical), searched on each manufacturer's OFFICIAL website only.
+
+    Send ONLY the generic product type (e.g. "patient monitor") and technical specs — never prices,
+    vendor names or hospital details. Every product and every comparison point returned carries the
+    official-page URL it came from; uncited points are dropped in code."""
+    ctx = _CTX.get(match_id)
+    if not ctx:
+        return json.dumps({"error": "unknown match_id; call find_matches first"})
+    try:
+        res = market.oem_search(product_type, specs)
+        products = [p for m in res["manufacturers"] for p in m.get("products", [])]
+        judged = matching.judge_listings(ctx["item"], products) if products else []
+    except Exception as e:  # noqa: BLE001
+        return _err("manufacturer comparison failed", e)
+    ctx["oem"] = judged
+    status = [{k: m.get(k) for k in ("manufacturer", "status", "message", "cached")} for m in res["manufacturers"]]
+    keep = ("manufacturer", "product_name", "model", "label", "reason", "key_specs", "listed_price_inr",
+            "price_text", "url", "points", "fetched_at")
+    return json.dumps({"status": res["status"], "query_sent": res["query"], "manufacturers_searched": status,
+                       "comparable_products": [{k: p.get(k) for k in keep} for p in judged
+                                               if p.get("label") != "unrelated"]}, default=str)
+
+
 class Offer(BaseModel):
     vendor_name: str
     unit_rate: float
@@ -182,8 +210,8 @@ def benchmark_item(match_id: str, offers: list[Offer]) -> str:
     """Benchmark EVERY vendor's offer for ONE requirement and recommend a vendor.
 
     Pass all offers for the same item (one per vendor quote; one offer if only one quote). Computes,
-    in code: price references in order of trust (other quotes > authorized-website prices > recent
-    Kauvery purchases > older purchases adjusted with an observed price index), total cost of
+    in code: price references in order of trust (other quotes > authorized / manufacturer-website
+    prices > Kauvery purchases inflated to today's prices), total cost of
     ownership over the item's working life, gaps vs what Kauvery typically gets, the verdict, the
     vendor ranking, and past suppliers worth inviting to quote."""
     ctx = _CTX.get(match_id)
@@ -204,7 +232,8 @@ def benchmark_item(match_id: str, offers: list[Offer]) -> str:
             life = matching.working_life(item_type)
         except Exception:  # noqa: BLE001 — optional table
             life = None
-        result = benchmark.assess_item([o.model_dump() for o in offers], ctx["matches"], ctx["listings"],
+        result = benchmark.assess_item([o.model_dump() for o in offers], ctx["matches"],
+                                       ctx["listings"] + ctx.get("oem", []),
                                        [i for i in indexes if i], life_years=life)
     except Exception as e:  # noqa: BLE001
         return _err("could not compute the benchmark", e)
@@ -222,23 +251,34 @@ CAPEX_INSTRUCTIONS = (
     "2. Group line items that are the same requirement across vendors.\n"
     "3. For each requirement: call find_matches ONCE (use the clearest description, brand, model and "
     "specs); then market_search with that match_id, passing ONLY the model name and technical specs "
-    "(never prices, vendor names or hospital details); then benchmark_item with that match_id and one "
-    "offer per vendor quote for this requirement.\n\n"
+    "(never prices, vendor names or hospital details); if the outcome is new_item_with_alternatives or "
+    "new_item_no_history, ALSO call oem_comparison with that match_id, the generic product type and "
+    "specs; then benchmark_item with that match_id and one offer per vendor quote for this requirement.\n\n"
     "Present, per requirement:\n"
     "- What the item is and the match outcome. For matched items, list exact/equivalent matches with "
     "the judge's reason. If the outcome is new_item_with_alternatives or new_item_no_history, start with "
     "**⚠️ New item: not purchased by Kauvery before** and list the closest variants with their spec "
-    "differences, last price and date.\n"
+    "differences, last price and date. Then a **Comparison with reference manufacturers** table "
+    "(manufacturer, product, model, key specs, listed price if stated) and the comparison points, built "
+    "ONLY from oem_comparison output. EVERY point must end with its source link, e.g. "
+    "\"12.1-inch touchscreen ([mindray.com](https://www.mindray.com/...))\". Never state a point about a "
+    "manufacturer without its URL from the tool; list manufacturers that returned nothing as 'no "
+    "comparable product found on the official website'.\n"
     "- Price references in the order returned (other quotes; authorized website with URL and date, "
-    "noted as a list price; recent purchase with line_id; older purchase showing BOTH raw and adjusted "
-    "price, the range, the index source, and every note verbatim).\n"
+    "noted as a list price; Kauvery purchases with line_id showing BOTH the raw price paid and the "
+    "inflation-adjusted price in today's terms, the adjustment steps (index and/or assumed rate), the "
+    "range, and every note verbatim).\n"
     "- A markdown table comparing vendors: unit price, warranty, AMC/CMC, FOC, total cost over the "
     "working life, delivery, payment terms. Show 'not costed' items as listed in the notes.\n"
+    "- Per vendor: % vs the best competing quote AND % vs the inflation-adjusted Kauvery purchase; the "
+    "verdict uses scored_variance (the worse of the two) — state its scored_basis.\n"
     "- Gaps with their citations; the verdict and its reason for each vendor; the recommended vendor "
     "and why (total cost first); past suppliers worth inviting to quote.\n\n"
     "Rules:\n"
     "- Every figure must come from tool output, with its source. Never estimate a price, a market "
     "price or an inflation rate yourself, and never compute totals or percentages yourself.\n"
+    "- Cite the source of EVERY point: a URL for anything from a website, a line_id for Kauvery "
+    "purchases, the vendor quote for quoted terms. A point without a source is not stated.\n"
     "- Say 'X% above/below the best reference', never 'overcharging'.\n"
     "- If market_search returns status not_configured, unavailable or error, say current market prices "
     "couldn't be checked (give the message) and continue with the other price references.\n"
@@ -252,7 +292,7 @@ def create_agent() -> Agent:
         name="Kauvery CAPEX Assistant",
         instructions=CAPEX_INSTRUCTIONS,
         model=CHAT_MODEL,
-        tools=[parse_quotation_pdf, find_matches, market_search, benchmark_item],
+        tools=[parse_quotation_pdf, find_matches, market_search, oem_comparison, benchmark_item],
     )
 
 

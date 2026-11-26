@@ -210,3 +210,136 @@ def search(model_name: str, specs: list[str] | None) -> dict:
     now = datetime.now(timezone.utc).isoformat(timespec="seconds")
     return {"status": "ok", "query": query, "cached": False,
             "results": [{**r, "fetched_at": now} for r in kept]}
+
+
+# ---------------------------------------------------------------------------- new items: OEM comparison
+# For an item Kauvery has never bought, compare it with what these manufacturers offer — searched on
+# each manufacturer's OFFICIAL website only, and every comparison point carries the URL it came from.
+# Admins can override this list in capex_ai.oem_reference_sites (manufacturer, domain, enabled).
+DEFAULT_OEM_SITES: dict[str, list[str]] = {
+    "Siemens Healthineers": ["siemens-healthineers.com"],
+    "GE HealthCare": ["gehealthcare.com", "gehealthcare.in"],
+    "Medtronic": ["medtronic.com"],
+    "Philips Healthcare": ["philips.com", "philips.co.in"],
+    "Stryker": ["stryker.com"],
+    "Olympus Medical": ["olympus-global.com", "olympusamerica.com", "olympus-ap.com"],
+    "Canon Medical Systems": ["medical.canon"],
+    "Dräger": ["draeger.com"],
+    "Mindray": ["mindray.com"],
+    "Sony (Medical Division)": ["pro.sony"],
+}
+OEM_WORKERS = int(os.getenv("OEM_SEARCH_WORKERS", "5"))
+MAX_OEM_PRODUCTS = int(os.getenv("OEM_MAX_PRODUCTS", "3"))
+
+OEM_SCHEMA = json.dumps({"products": {
+    "type": "array",
+    "description": "Products from this manufacturer comparable to the described item, from its official website",
+    "items": {"type": "object", "properties": {
+        "source_url": {"type": "string", "description": "Full URL of the official product page"},
+        "product_name": {"type": "string"},
+        "model": {"type": "string"},
+        "product_type": {"type": "string"},
+        "key_specs": {"type": "string", "description": "Technical specs exactly as stated on the page"},
+        "listed_price_inr": {"type": "number", "description": "Price in INR if the page states one; else null"},
+        "price_text": {"type": "string"},
+        "points": {"type": "array", "description": "Comparison points, each stated on a specific page",
+                   "items": {"type": "object", "properties": {
+                       "point": {"type": "string", "description": "One fact (spec, feature, warranty, service)"},
+                       "source_url": {"type": "string", "description": "URL of the page stating this point"}}}},
+    }}}})
+OEM_INSTRUCTIONS = (
+    "The input is a generic hospital equipment type and its technical specs. Find this manufacturer's "
+    "products of the same type on its OFFICIAL website only. Report only what the pages state; use null "
+    "for anything not stated. Never estimate or convert a price. Every product and every comparison "
+    "point must include the source_url of the official page it came from.")
+assert "'" not in OEM_SCHEMA
+
+_oem_cache: dict = {"at": 0.0, "sites": None}
+
+
+def load_oem_sites() -> dict[str, list[str]]:
+    """manufacturer -> official domains. Table rows (if any) replace the defaults."""
+    from agent_server.db import fq, run_sql
+    if _oem_cache["sites"] is not None and time.time() - _oem_cache["at"] < ALLOWLIST_TTL_S:
+        return _oem_cache["sites"]
+    sites: dict[str, list[str]] = {}
+    try:
+        for r in run_sql(f"SELECT manufacturer, domain FROM {fq('oem_reference_sites')} WHERE coalesce(enabled, true)"):
+            d = normalise_domain(r.get("domain"))
+            if r.get("manufacturer") and _DOMAIN.match(d):
+                sites.setdefault(r["manufacturer"], []).append(d)
+    except Exception:  # noqa: BLE001 — optional table; fall back to the defaults
+        sites = {}
+    sites = sites or DEFAULT_OEM_SITES
+    _oem_cache.update(at=time.time(), sites=sites)
+    return sites
+
+
+def parse_oem(raw, manufacturer: str, domains: list[str]) -> tuple[list[dict], list[str], str | None]:
+    """ai_enrich VARIANT -> (products on this manufacturer's official domains, URLs returned, error).
+
+    A product is kept only if its page is on the manufacturer's own domains; a comparison point is
+    kept only if it cites such a page. Uncited points are dropped, never shown."""
+    data = json.loads(raw) if isinstance(raw, str) else (raw or {})
+    if data.get("error_message"):
+        return [], [], str(data["error_message"])
+    resp = _unwrap(data.get("response") or {})
+    products = [x for x in (resp.get("products") or []) if isinstance(x, dict)]
+    returned = [str(s) for s in ((data.get("metadata") or {}).get("sources") or [])]
+    returned += [str(x.get("source_url") or "") for x in products]
+    kept = []
+    for x in products:
+        url = str(x.get("source_url") or "")
+        if not host_allowed(url, domains):
+            continue
+        points = [{"point": str(p.get("point")).strip(), "source_url": str(p.get("source_url"))}
+                  for p in (x.get("points") or []) if isinstance(p, dict) and p.get("point")
+                  and host_allowed(str(p.get("source_url") or ""), domains)]
+        kept.append({"url": url, "domain": normalise_domain(urlparse(url).hostname), "title": x.get("product_name"),
+                     "manufacturer": manufacturer, "source_kind": "oem_official",
+                     **{k: v for k, v in x.items() if k not in ("source_url", "points")}, "points": points})
+    return kept[:MAX_OEM_PRODUCTS], returned, None
+
+
+def _ai_enrich_oem(query: str, domains: list[str]):
+    from agent_server.db import run_sql
+    sources = json.dumps([{"type": "web_search", "config": {"allowed_domains": domains}}])
+    rows = run_sql(f"""SELECT CAST(ai_enrich(:q, '{OEM_SCHEMA}', :sources,
+                              map('instructions', :ins, 'enableRationale', 'false')) AS STRING) AS r""",
+                   {"q": query, "sources": sources, "ins": OEM_INSTRUCTIONS})
+    return rows[0]["r"] if rows else None
+
+
+def _oem_one(manufacturer: str, domains: list[str], query: str) -> dict:
+    key = f"[oem:{manufacturer}] {query}"          # cache key; the audit log records the real query
+    hit = _cached(key)
+    if hit:
+        _log(query, domains, [r["url"] for r in hit], [r["url"] for r in hit], "cache_hit")
+        products = [{"url": r["url"], "domain": r["domain"], "title": r["title"],
+                     **json.loads(r.get("snippet") or "{}"), "fetched_at": str(r.get("fetched_at"))} for r in hit]
+        return {"manufacturer": manufacturer, "status": "ok", "cached": True, "products": products}
+    try:
+        raw = _ai_enrich_oem(query, domains)
+    except Exception as e:  # noqa: BLE001
+        _log(query, domains, [], [], "unavailable")
+        return {"manufacturer": manufacturer, "status": "unavailable", "products": [],
+                "message": f"Databricks web search is not available here: {str(e)[:200]}"}
+    kept, returned, err = parse_oem(raw, manufacturer, domains)
+    _log(query, domains, returned, [r["url"] for r in kept], "error" if err else "ok")
+    if err:
+        return {"manufacturer": manufacturer, "status": "error", "products": [], "message": err[:200]}
+    _store(key, kept)
+    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    return {"manufacturer": manufacturer, "status": "ok", "cached": False,
+            "products": [{**r, "fetched_at": now} for r in kept]}
+
+
+def oem_search(product_type: str, specs: list[str] | None) -> dict:
+    """Search every reference manufacturer's official website (in parallel) for comparable products."""
+    from concurrent.futures import ThreadPoolExecutor
+    query = build_query(product_type, specs)
+    sites = load_oem_sites()
+    with ThreadPoolExecutor(max_workers=max(1, OEM_WORKERS)) as ex:
+        per = list(ex.map(lambda kv: _oem_one(kv[0], kv[1], query), sites.items()))
+    return {"status": "ok" if any(p["status"] == "ok" for p in per) else "unavailable",
+            "query": query, "manufacturers": per}
