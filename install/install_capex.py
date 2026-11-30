@@ -352,7 +352,7 @@ _env = [
     ("VS_INDEX", VS_INDEX), ("CHAT_MODEL", CHAT_MODEL), ("EXTRACT_MODEL", EXTRACT_MODEL),
     ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA), ("INFLATION_PCT", str(INFLATION_PCT)),
 ]
-app_yaml = 'command: ["uv", "run", "start-server"]\n'
+app_yaml = 'command: ["python", "-m", "agent_server.start_server"]\n'
 app_yaml += "# Generated from install_capex §1 — edit §1 and re-run; do not hand-edit.\n\nenv:\n"
 for k, v in _env:
     app_yaml += f'  - name: {k}\n    value: "{v}"\n'

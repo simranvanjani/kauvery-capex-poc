@@ -1,4 +1,4 @@
-command: ["uv", "run", "start-server"]
+command: ["python", "-m", "agent_server.start_server"]
 # databricks apps listen on port 8000; start-server serves our custom UI + /api + the agent.
 # Auth: all tool calls run as the app SERVICE PRINCIPAL (OBO/user_api_scopes was unreliable in this
 # workspace). install/install_capex §7 regenerates this file from its configuration cell and grants the

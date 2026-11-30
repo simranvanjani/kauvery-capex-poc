@@ -217,3 +217,7 @@ if _STATIC.exists():
 
 def main():
     agent_server.run(app_import_string="agent_server.start_server:app")
+
+
+if __name__ == "__main__":
+    main()
