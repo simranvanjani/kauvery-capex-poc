@@ -32,6 +32,8 @@ env:
   - name: LAKEBASE_SCHEMA
     value: "capex_hist"
   # Assumed %/yr inflation for months no observed price index covers (0 = off).
+  - name: LAKEBASE_PROJECT
+    value: "capex-v2"
   - name: INFLATION_PCT
     value: "5.0"
   # Market search: Databricks ai_enrich web search on the SQL warehouse, restricted to

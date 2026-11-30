@@ -350,7 +350,8 @@ _env = [
     ("CHAT_PROXY_TIMEOUT_SECONDS", "300"),
     ("CATALOG", CATALOG), ("SCHEMA", SCHEMA), ("AI_SCHEMA", AI_SCHEMA), ("VOLUME", VOLUME),
     ("VS_INDEX", VS_INDEX), ("CHAT_MODEL", CHAT_MODEL), ("EXTRACT_MODEL", EXTRACT_MODEL),
-    ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA), ("INFLATION_PCT", str(INFLATION_PCT)),
+    ("LAKEBASE_SCHEMA", LAKEBASE_SCHEMA), ("LAKEBASE_PROJECT", LAKEBASE_PROJECT),
+    ("INFLATION_PCT", str(INFLATION_PCT)),
 ]
 app_yaml = 'command: ["python", "-m", "agent_server.start_server"]\n'
 app_yaml += "# Generated from install_capex §1 — edit §1 and re-run; do not hand-edit.\n\nenv:\n"

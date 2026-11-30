@@ -20,13 +20,11 @@ import time
 import psycopg2
 from databricks.sdk import WorkspaceClient
 
-# capex-v2 Autoscaling Lakebase — production branch / primary endpoint. Overridable via env.
-ENDPOINT = os.getenv(
-    "LAKEBASE_ENDPOINT", "projects/capex-v2/branches/production/endpoints/primary"
-)
-PGHOST = os.getenv(
-    "PGHOST", "ep-winter-flower-e7lbinuq.database.centralindia.azuredatabricks.net"
-)
+# Lakebase Autoscaling project (production branch / primary endpoint). Set LAKEBASE_PROJECT (written
+# by the installer) or LAKEBASE_ENDPOINT; the host is looked up from the endpoint unless PGHOST is set.
+LAKEBASE_PROJECT = os.getenv("LAKEBASE_PROJECT", "capex-v2")
+ENDPOINT = os.getenv("LAKEBASE_ENDPOINT") or f"projects/{LAKEBASE_PROJECT}/branches/production/endpoints/primary"
+_PGHOST_ENV = os.getenv("PGHOST")
 PGDATABASE = os.getenv("PGDATABASE", "databricks_postgres")
 SCHEMA = os.getenv("LAKEBASE_SCHEMA", "capex")
 # Postgres role to connect as. Leave PGUSER unset in-app to use the SP identity from the SDK.
@@ -54,6 +52,17 @@ def _role() -> str:
     return _user
 
 
+_host = None
+
+
+def _pghost() -> str:
+    """PGHOST if set, else the endpoint's read-write host from the Lakebase API."""
+    global _host
+    if _host is None:
+        _host = _PGHOST_ENV or _client().api_client.do("GET", f"/api/2.0/postgres/{ENDPOINT}")["status"]["hosts"]["host"]
+    return _host
+
+
 def _mint_token() -> str:
     global _token, _token_exp
     resp = _client().api_client.do(
@@ -67,7 +76,7 @@ def _mint_token() -> str:
 def _connect():
     tok = _token if (_token and time.time() < _token_exp) else _mint_token()
     c = psycopg2.connect(
-        host=PGHOST, user=_role(), password=tok, dbname=PGDATABASE,
+        host=_pghost(), user=_role(), password=tok, dbname=PGDATABASE,
         sslmode="require", connect_timeout=15,
     )
     c.autocommit = True
