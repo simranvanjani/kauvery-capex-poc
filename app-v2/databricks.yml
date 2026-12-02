@@ -1,38 +1,44 @@
 bundle:
   name: capex_copilot
 
+# Primary install path is the install/install_capex notebook (it deploys the app too). This bundle is
+# the CLI alternative: `databricks bundle deploy -t dev && databricks bundle run capex_copilot -t dev`.
 variables:
-  # Fill these for your workspace (install.py can pass them / or set here).
   warehouse_id:
-    description: SQL warehouse id used for UC-function calls + ai_query PDF parsing
+    description: SQL warehouse id (serverless or pro — vector_search() does not run on classic)
     default: ""            # TODO: set your SQL warehouse id
-  experiment_id:
-    description: MLflow experiment id for agent tracing
-    default: ""            # TODO: set after `databricks experiments create` (or let quickstart create one)
   catalog:
     default: kauvey_poc
   schema:
+    description: Gold schema holding the customer's history table (read-only)
     default: gold
+  ai_schema:
+    description: Schema for derived assets (item_catalog, search index, market tables)
+    default: capex_ai
   chat_model:
-    description: Conversational FM endpoint (agent brain). Must exist in the target workspace.
+    description: Conversational FM endpoint (agent brain + LLM judge). Must exist in the workspace.
     default: databricks-claude-sonnet-4-5
   extract_model:
     description: PDF-extraction FM endpoint. ai_query needs responseFormat=json_object (Claude does
       NOT support it) -> use a Llama/GPT endpoint that EXISTS in the target workspace.
     default: databricks-llama-4-maverick
+  embed_model:
+    description: Embedding endpoint used by the Vector Search index (managed embeddings)
+    default: databricks-gte-large-en
+  lakebase_project:
+    description: Lakebase Autoscaling project_id for conversation history + feedback
+    default: capex-v2
 
 resources:
   apps:
     capex_copilot:
       name: "capex-quote-review"
-      description: "Kauvery CAPEX Copilot — quotation review assistant (OBO, per-user history & feedback)"
+      description: "Kauvery CAPEX Copilot — quotation review: LLM matching, market search, vendor benchmark"
       source_code_path: ./
 
-      # On-behalf-of-user: the app forwards the signed-in user's token and the agent's tools act as
-      # that user. Databricks enforces both these scopes AND the user's own grants.
       # Auth: tool calls run as the app service principal (OBO/user_api_scopes was unreliable in
-      # this workspace). Grant the SP UC permissions (USE CATALOG/SCHEMA, SELECT on the history
-      # table, EXECUTE on the functions, READ/WRITE VOLUME) separately via SQL GRANT.
+      # this workspace). Grant the SP UC permissions on gold + capex_ai separately via SQL GRANT
+      # (install_capex §7 does this).
 
       config:
         command: ["uv", "run", "start-server"]
@@ -48,12 +54,14 @@ resources:
             value: ${var.catalog}
           - name: SCHEMA
             value: ${var.schema}
-          - name: CHAT_MODEL                     # conversational FM (agent brain)
+          - name: AI_SCHEMA
+            value: ${var.ai_schema}
+          - name: VS_INDEX
+            value: "item_catalog_index"
+          - name: CHAT_MODEL
             value: ${var.chat_model}
-          - name: EXTRACT_MODEL                  # PDF extraction (needs json_object responseFormat)
+          - name: EXTRACT_MODEL
             value: ${var.extract_model}
-          - name: MODEL_ENDPOINT                 # custom scikit-learn scorer
-            value: "capex-worth-it"
           - name: LAKEBASE_SCHEMA
             value: "capex_hist"
           - name: DATABRICKS_WAREHOUSE_ID
@@ -61,27 +69,28 @@ resources:
 
       # Resources the app's service principal is granted on deploy (create-or-update).
       resources:
-        - name: "chat-llm"                       # conversational FM
+        - name: "chat-llm"                       # agent + LLM judge
           serving_endpoint:
             name: ${var.chat_model}
             permission: "CAN_QUERY"
-        - name: "extract-llm"                    # PDF-extraction FM
+        - name: "extract-llm"                    # PDF extraction
           serving_endpoint:
             name: ${var.extract_model}
             permission: "CAN_QUERY"
-        - name: "model-endpoint"                 # custom scikit-learn scorer
+        - name: "embed-llm"                      # embeddings for hybrid search queries
           serving_endpoint:
-            name: "capex-worth-it"
+            name: ${var.embed_model}
             permission: "CAN_QUERY"
         - name: "sql-warehouse"
           sql_warehouse:
             id: ${var.warehouse_id}
             permission: "CAN_USE"
-        # Conversation history + feedback (per-user isolated, 7-day) live in Lakebase.
-        - name: "database"
-          database:
-            database_name: databricks_postgres
-            instance_name: capex-v2
+        # Conversation history + feedback live in Lakebase (Autoscaling -> `postgres` resource key;
+        # the legacy `database` key is for retired provisioned instances).
+        - name: "postgres"
+          postgres:
+            branch: projects/${var.lakebase_project}/branches/production
+            database: projects/${var.lakebase_project}/branches/production/databases/databricks-postgres
             permission: "CAN_CONNECT_AND_CREATE"
 
 targets:

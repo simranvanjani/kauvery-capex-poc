@@ -1,9 +1,8 @@
-command: ["uv", "run", "start-server"]
+command: ["python", "-m", "agent_server.start_server"]
 # databricks apps listen on port 8000; start-server serves our custom UI + /api + the agent.
 # Auth: all tool calls run as the app SERVICE PRINCIPAL (OBO/user_api_scopes was unreliable in this
-# workspace — user tokens weren't granted the requested scopes). The SP is granted the UC
-# permissions (USE CATALOG/SCHEMA, SELECT on the history table, EXECUTE on the functions, READ/WRITE
-# VOLUME) plus the endpoint/warehouse resource grants declared on the app.
+# workspace). install/install_capex §7 regenerates this file from its configuration cell and grants the
+# SP: SELECT on gold + capex_ai, MODIFY on the market log/cache tables, READ/WRITE on the landing volume.
 
 env:
   - name: MLFLOW_TRACKING_URI
@@ -12,22 +11,30 @@ env:
     value: "databricks-uc"
   - name: CHAT_PROXY_TIMEOUT_SECONDS
     value: "300"
-  # Warehouse the agent's UC-function / ai_query SQL tools run against (resource attached to the app).
+  # Warehouse the agent's SQL runs on (serverless/pro: vector_search() isn't available on classic).
   - name: DATABRICKS_WAREHOUSE_ID
     valueFrom: "sql-warehouse"
   # ---- CAPEX config ----
   - name: CATALOG
     value: "kauvey_poc"
-  - name: SCHEMA
+  - name: SCHEMA                 # gold: the customer's history (read-only)
     value: "gold"
-  - name: MODEL_ENDPOINT
-    value: "capex-worth-it"
-  - name: CHAT_MODEL
+  - name: AI_SCHEMA              # derived: item_catalog, search index, market allowlist/log/cache
+    value: "capex_ai"
+  - name: VS_INDEX
+    value: "item_catalog_index"
+  - name: CHAT_MODEL             # agent + LLM judge (tool-calling)
     value: "databricks-claude-sonnet-4-5"
   # PDF extraction ai_query needs json_object responseFormat (unsupported by Claude) -> keep Llama.
   - name: EXTRACT_MODEL
     value: "databricks-llama-4-maverick"
-  # Lakebase schema the app SP creates & OWNS on startup. Fresh name avoids the user-owned 'capex'
-  # test schema (SP has CAN_CONNECT_AND_CREATE; it can only use schemas it created).
+  # Lakebase schema the app SP creates & OWNS on startup (conversation history + feedback).
   - name: LAKEBASE_SCHEMA
     value: "capex_hist"
+  # Assumed %/yr inflation for months no observed price index covers (0 = off).
+  - name: LAKEBASE_PROJECT
+    value: "capex-v2"
+  - name: INFLATION_PCT
+    value: "5.0"
+  # Market search: Databricks ai_enrich web search on the SQL warehouse, restricted to
+  # capex_ai.market_allowlist. No API key needed.
